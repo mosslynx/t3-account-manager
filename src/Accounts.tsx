@@ -549,7 +549,7 @@ function AddAccountModal({
         defaultName: null,
         filter:
           driver === "codex"
-            ? "Codex 凭据 (auth.json)\0*.json\0所有文件 (*.*)\0*.*\0"
+            ? "凭据文件 (auth.json / sub2api / CPA)\0*.json\0所有文件 (*.*)\0*.*\0"
             : "AGY 凭据 (*.json; antigravity-oauth-token)\0*.json;*\0所有文件 (*.*)\0*.*\0",
       });
       if (picked) setFilePath(picked);
@@ -571,17 +571,31 @@ function AddAccountModal({
               name: name.trim(),
               routeKey,
             })
-          : await invoke<VaultState>("vault_import_credential_file", {
+          : await invoke<
+              VaultState & { importedIds?: string[]; skippedCount?: number }
+            >("vault_import_credential_file", {
               driver,
               name: name.trim(),
               routeKey,
               filePath: filePath.trim(),
             });
+      const importedCount =
+        "importedIds" in next && Array.isArray(next.importedIds)
+          ? next.importedIds.length
+          : 1;
+      const skippedCount =
+        "skippedCount" in next && typeof next.skippedCount === "number"
+          ? next.skippedCount
+          : 0;
+      const importMsg =
+        importedCount > 1
+          ? `已批量导入 ${importedCount} 个账号并加密入库${skippedCount ? `（跳过 ${skippedCount} 个非 Codex/AGY 条目）` : ""}。`
+          : `已导入凭据并加密入库${name.trim() ? `「${name.trim()}」` : ""}${skippedCount ? `（跳过 ${skippedCount} 个非 Codex/AGY 条目）` : ""}。`;
       await onDone(
         next,
         mode === "login"
           ? `已完成登录并加密入库「${name.trim()}」。`
-          : `已导入凭据并加密入库${name.trim() ? `「${name.trim()}」` : ""}。`,
+          : importMsg,
       );
     } catch (err) {
       setError(String(err));
@@ -673,8 +687,7 @@ function AddAccountModal({
           </label>
           {mode === "file" && (
             <label>
-              凭据文件路径（
-              {driver === "codex" ? "auth.json" : "antigravity-oauth-token"}）
+              凭据文件路径（支持原生 / sub2api / CPA 格式）
               <div className="file-row">
                 <input
                   value={filePath}
@@ -692,7 +705,7 @@ function AddAccountModal({
           <p>
             {mode === "login"
               ? "程序将在干净的临时目录注入所选代理并启动登录流程（AGY 自动启用文件存储模式），登录成功后立即加密入库并清理临时目录。"
-              : "支持 auth.json、antigravity-oauth-token，以及含 email / refresh_token 的 AGY JSON 列表，自动转换并加密入库。"}
+              : "支持原生 auth.json、antigravity-oauth-token，以及 sub2api（单条/批量导出）、CPA (CLIProxyAPI) 和 AGY JSON 列表，自动识别平台并无损转换后加密入库。"}
           </p>
           {error && (
             <div className="warning" role="alert">

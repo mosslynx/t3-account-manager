@@ -10,6 +10,7 @@ use std::{
 use tempfile::NamedTempFile;
 use url::Url;
 
+#[cfg(test)]
 const CLASH: &str = "http://127.0.0.1:7897";
 
 pub fn needs_clash(raw: &str) -> bool {
@@ -39,6 +40,7 @@ fn check_route_with_front(
         connect(&address)
     }
 }
+#[cfg(test)]
 fn check_route(raw: &str, connect: impl FnMut(&str) -> Res<()>) -> Res<()> {
     check_route_with_front(raw, Some(CLASH), connect)
 }

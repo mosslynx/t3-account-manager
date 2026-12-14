@@ -24,7 +24,7 @@ use std::{
     fs::{self, OpenOptions},
     net::Ipv4Addr,
     os::windows::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -286,46 +286,216 @@ pub struct ParsedCred {
     pub suggested_name: String,
 }
 
+fn non_empty_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn detect_entry_driver(obj: &Map<String, Value>) -> Option<Result<&'static str, String>> {
+    let classify = |raw: &str, ignore_auth_kind: bool| -> Option<Result<&'static str, String>> {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        match lower.as_str() {
+            "codex" | "openai" | "chatgpt" | "openai-codex" => Some(Ok("codex")),
+            "antigravity" | "agy" | "gemini" | "gemini-cli" | "google" => Some(Ok("antigravity")),
+            "oauth" | "oauth2" | "oauth-personal" | "consumer" | "apikey" | "api_key"
+            | "bearer"
+                if ignore_auth_kind =>
+            {
+                None
+            }
+            _ => Some(Err(raw.trim().to_owned())),
+        }
+    };
+    if let Some(platform) = non_empty_str(obj, "platform") {
+        if let Some(res) = classify(platform, false) {
+            return Some(res);
+        }
+    }
+    if let Some(kind) = non_empty_str(obj, "type") {
+        if let Some(res) = classify(kind, true) {
+            return Some(res);
+        }
+    }
+    None
+}
+
 pub fn parse_credential(driver: &str, raw_text: &str) -> Res<ParsedCred> {
     if !matches!(driver, "codex" | "antigravity") {
         return Err("不支持的账号类型".into());
     }
     let trimmed = raw_text.trim_start_matches('\u{feff}').trim();
-    if trimmed.is_empty() || trimmed.len() > 512 * 1024 {
+    if trimmed.is_empty() || trimmed.len() > 2 * 1024 * 1024 {
         return Err("凭据内容为空或大小异常".into());
     }
-    let parsed: Value = serde_json::from_str(trimmed).map_err(|_| "凭据不是有效的 JSON 格式")?;
-    if !parsed.is_object() {
+    let parsed_top: Value =
+        serde_json::from_str(trimmed).map_err(|_| "凭据不是有效的 JSON 格式")?;
+    let parsed_owned: Value;
+    let parsed: &Value = if let Some(accounts) = parsed_top
+        .as_object()
+        .and_then(|m| m.get("accounts"))
+        .and_then(Value::as_array)
+    {
+        if accounts.len() == 1 && accounts[0].is_object() {
+            parsed_owned = accounts[0].clone();
+            &parsed_owned
+        } else {
+            return Err("该文件包含多个账号条目，请通过「导入凭据文件」批量导入".into());
+        }
+    } else {
+        &parsed_top
+    };
+    let Some(obj) = parsed.as_object() else {
         return Err("凭据结构无效".into());
+    };
+    if let Some(detected) = detect_entry_driver(obj) {
+        match detected {
+            Ok(other) if other != driver => {
+                let target_label = if other == "codex" {
+                    "Codex"
+                } else {
+                    "Antigravity"
+                };
+                return Err(
+                    format!("该凭据属于 {target_label}，请切换账号类型或直接通过文件导入").into(),
+                );
+            }
+            Err(unsupported) => {
+                return Err(format!("不支持的平台凭据类型：{unsupported}").into());
+            }
+            _ => {}
+        }
     }
-    let cred_hash = digest(&canonical_json(&parsed));
+    let cred_hash = digest(&canonical_json(parsed));
+    let sub_creds = obj.get("credentials").and_then(Value::as_object);
+    let extra = obj.get("extra").and_then(Value::as_object);
 
     if driver == "codex" {
-        let tokens = parsed.get("tokens").and_then(|v| v.as_object());
-        let has_tokens = tokens.is_some_and(|t| {
+        let tokens = obj.get("tokens").and_then(Value::as_object);
+        let has_native_tokens = tokens.is_some_and(|t| {
             ["access_token", "refresh_token", "id_token"]
                 .iter()
-                .any(|k| {
-                    t.get(*k)
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|s| !s.trim().is_empty())
-                })
+                .any(|k| non_empty_str(t, k).is_some())
         });
-        let has_key = parsed["OPENAI_API_KEY"]
-            .as_str()
-            .is_some_and(|s| !s.trim().is_empty());
-        if !has_tokens && !has_key {
-            return Err("Codex auth.json 缺少有效的登录令牌或 API Key".into());
+        let has_native_key = non_empty_str(obj, "OPENAI_API_KEY").is_some();
+
+        if has_native_tokens || has_native_key {
+            let email = tokens
+                .and_then(|t| non_empty_str(t, "id_token"))
+                .map(jwt_email)
+                .filter(|s| !s.is_empty())
+                .or_else(|| non_empty_str(obj, "email").map(str::to_owned))
+                .unwrap_or_default();
+            let account_id = tokens
+                .and_then(|t| non_empty_str(t, "account_id"))
+                .map(str::to_owned)
+                .unwrap_or_default();
+            let (identity, hint) = if !email.is_empty() {
+                (
+                    format!("codex:email:{}", email.to_ascii_lowercase()),
+                    mask_email(&email),
+                )
+            } else if !account_id.is_empty() {
+                let h = if account_id.len() > 10 {
+                    format!(
+                        "ID {}…{}",
+                        &account_id[..6],
+                        &account_id[account_id.len() - 4..]
+                    )
+                } else {
+                    format!("ID {account_id}")
+                };
+                (format!("codex:acct:{account_id}"), h)
+            } else {
+                (
+                    format!("codex:hash:{}", &cred_hash[..16]),
+                    if has_native_key { "API Key" } else { "OAuth" }.into(),
+                )
+            };
+            return Ok(ParsedCred {
+                credential: trimmed.to_owned(),
+                fingerprint: cred_hash,
+                identity,
+                hint,
+                suggested_name: email,
+            });
         }
-        let email = tokens
-            .and_then(|t| t.get("id_token"))
-            .and_then(|v| v.as_str())
-            .map(jwt_email)
-            .unwrap_or_default();
-        let account_id = tokens
-            .and_then(|t| t.get("account_id"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_owned())
+
+        // sub2api (nested `credentials`) or CPA (flat top-level) Codex credential normalization
+        let src = sub_creds.unwrap_or(obj);
+        let id_token = non_empty_str(src, "id_token")
+            .or_else(|| non_empty_str(obj, "id_token"))
+            .unwrap_or("");
+        let access_token = non_empty_str(src, "access_token")
+            .or_else(|| non_empty_str(obj, "access_token"))
+            .unwrap_or("");
+        let refresh_token = non_empty_str(src, "refresh_token")
+            .or_else(|| non_empty_str(obj, "refresh_token"))
+            .unwrap_or("");
+        let account_id = non_empty_str(src, "account_id")
+            .or_else(|| non_empty_str(src, "chatgpt_account_id"))
+            .or_else(|| non_empty_str(obj, "account_id"))
+            .or_else(|| non_empty_str(obj, "chatgpt_account_id"))
+            .unwrap_or("");
+        let last_refresh = non_empty_str(obj, "last_refresh")
+            .or_else(|| extra.and_then(|e| non_empty_str(e, "last_refresh")))
+            .or_else(|| non_empty_str(src, "last_refresh"))
+            .unwrap_or("");
+        let api_key = non_empty_str(src, "api_key")
+            .or_else(|| non_empty_str(src, "openai_api_key"))
+            .or_else(|| non_empty_str(obj, "api_key"))
+            .unwrap_or("");
+
+        let has_oauth =
+            !id_token.is_empty() || !access_token.is_empty() || !refresh_token.is_empty();
+        if !has_oauth && api_key.is_empty() {
+            return Err(
+                "Codex 凭据缺少有效的登录令牌或 API Key（支持原生 auth.json、sub2api 与 CPA 格式）"
+                    .into(),
+            );
+        }
+
+        let normalized = if has_oauth {
+            let mut tok_map = Map::new();
+            if !id_token.is_empty() {
+                tok_map.insert("id_token".into(), json!(id_token));
+            }
+            if !access_token.is_empty() {
+                tok_map.insert("access_token".into(), json!(access_token));
+            }
+            if !refresh_token.is_empty() {
+                tok_map.insert("refresh_token".into(), json!(refresh_token));
+            }
+            if !account_id.is_empty() {
+                tok_map.insert("account_id".into(), json!(account_id));
+            }
+            let mut root = Map::new();
+            root.insert("OPENAI_API_KEY".into(), Value::Null);
+            root.insert("tokens".into(), Value::Object(tok_map));
+            if !last_refresh.is_empty() {
+                root.insert("last_refresh".into(), json!(last_refresh));
+            }
+            Value::Object(root)
+        } else {
+            json!({ "OPENAI_API_KEY": api_key })
+        };
+
+        let stored_text = serde_json::to_string(&normalized).map_err(|_| "凭据序列化失败")?;
+        let final_hash = digest(&canonical_json(&normalized));
+        let email = (!id_token.is_empty())
+            .then(|| jwt_email(id_token))
+            .filter(|s| !s.is_empty())
+            .or_else(|| non_empty_str(src, "email").map(str::to_owned))
+            .or_else(|| non_empty_str(obj, "email").map(str::to_owned))
+            .or_else(|| {
+                extra
+                    .and_then(|e| non_empty_str(e, "email"))
+                    .map(str::to_owned)
+            })
             .unwrap_or_default();
         let (identity, hint) = if !email.is_empty() {
             (
@@ -345,67 +515,85 @@ pub fn parse_credential(driver: &str, raw_text: &str) -> Res<ParsedCred> {
             (format!("codex:acct:{account_id}"), h)
         } else {
             (
-                format!("codex:hash:{}", &cred_hash[..16]),
-                if has_key { "API Key" } else { "OAuth" }.into(),
+                format!("codex:hash:{}", &final_hash[..16]),
+                if has_oauth { "OAuth" } else { "API Key" }.into(),
             )
         };
         return Ok(ParsedCred {
-            credential: trimmed.to_owned(),
-            fingerprint: cred_hash,
+            credential: stored_text,
+            fingerprint: final_hash,
             identity,
             hint,
             suggested_name: email,
         });
     }
 
-    // Antigravity: supports native nested token dict, string token, and simplified {email, refresh_token}
-    let token_val = parsed.get("token");
-    let has_nested_token = token_val.and_then(|v| v.as_object()).is_some_and(|t| {
+    // Antigravity: supports native nested token dict, string token, simplified {email, refresh_token},
+    // CPA flat JSON, and sub2api nested `credentials`
+    let src = sub_creds.unwrap_or(obj);
+    let top_token_val = obj.get("token");
+    let has_top_nested_token = top_token_val.and_then(Value::as_object).is_some_and(|t| {
         ["access_token", "refresh_token", "id_token"]
             .iter()
-            .any(|k| {
-                t.get(*k)
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| !s.trim().is_empty())
-            })
+            .any(|k| non_empty_str(t, k).is_some())
     });
-    let has_str_token = token_val
-        .and_then(|v| v.as_str())
+    let has_top_str_token = top_token_val
+        .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
-    let raw_refresh = parsed["refresh_token"]
-        .as_str()
-        .map(str::trim)
+    let nested_src_token = src.get("token").and_then(Value::as_object);
+    let raw_refresh = non_empty_str(src, "refresh_token")
+        .or_else(|| non_empty_str(obj, "refresh_token"))
+        .or_else(|| nested_src_token.and_then(|t| non_empty_str(t, "refresh_token")))
         .unwrap_or("");
-    let raw_access = parsed["access_token"].as_str().map(str::trim).unwrap_or("");
+    let raw_access = non_empty_str(src, "access_token")
+        .or_else(|| non_empty_str(obj, "access_token"))
+        .or_else(|| nested_src_token.and_then(|t| non_empty_str(t, "access_token")))
+        .unwrap_or("");
+    let raw_id_token = non_empty_str(src, "id_token")
+        .or_else(|| non_empty_str(obj, "id_token"))
+        .or_else(|| nested_src_token.and_then(|t| non_empty_str(t, "id_token")))
+        .unwrap_or("");
     let has_alt = !raw_refresh.is_empty() || !raw_access.is_empty();
-    if !(has_nested_token || has_str_token || has_alt) {
-        return Err("AGY antigravity-oauth-token 缺少有效令牌".into());
+    if !(has_top_nested_token || has_top_str_token || has_alt) {
+        return Err(
+            "AGY 凭据缺少有效令牌（支持原生 antigravity-oauth-token、sub2api、CPA 与 JSON 列表）"
+                .into(),
+        );
     }
-    let email = ["id_token_email", "email"]
-        .iter()
-        .find_map(|k| parsed[*k].as_str().map(str::trim).filter(|s| !s.is_empty()))
-        .unwrap_or("")
-        .to_owned();
+    let email = non_empty_str(obj, "id_token_email")
+        .or_else(|| non_empty_str(src, "id_token_email"))
+        .or_else(|| non_empty_str(src, "email"))
+        .or_else(|| non_empty_str(obj, "email"))
+        .or_else(|| extra.and_then(|e| non_empty_str(e, "email")))
+        .map(str::to_owned)
+        .or_else(|| {
+            (!raw_id_token.is_empty())
+                .then(|| jwt_email(raw_id_token))
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
 
-    let (stored_text, final_hash) =
-        if !has_nested_token && !has_str_token && !raw_refresh.is_empty() {
-            let normalized = json!({
-                "token": {
-                    "access_token": if raw_access.is_empty() { "expired" } else { raw_access },
-                    "token_type": "Bearer",
-                    "refresh_token": raw_refresh,
-                    "expiry": "2000-01-01T00:00:00Z",
-                    "expires_in": 3599,
-                },
-                "auth_method": "consumer",
-                "id_token_email": email,
-            });
-            let text = serde_json::to_string(&normalized).map_err(|_| "凭据序列化失败")?;
-            let h = digest(&canonical_json(&normalized));
-            (text, h)
-        } else {
-            (trimmed.to_owned(), cred_hash)
-        };
+    let (stored_text, final_hash) = if !has_top_nested_token
+        && !has_top_str_token
+        && (!raw_refresh.is_empty() || sub_creds.is_some())
+    {
+        let normalized = json!({
+            "token": {
+                "access_token": if raw_access.is_empty() { "expired" } else { raw_access },
+                "token_type": "Bearer",
+                "refresh_token": raw_refresh,
+                "expiry": "2000-01-01T00:00:00Z",
+                "expires_in": 3599,
+            },
+            "auth_method": "consumer",
+            "id_token_email": email,
+        });
+        let text = serde_json::to_string(&normalized).map_err(|_| "凭据序列化失败")?;
+        let h = digest(&canonical_json(&normalized));
+        (text, h)
+    } else {
+        (trimmed.to_owned(), cred_hash)
+    };
 
     let (identity, hint) = if !email.is_empty() {
         (
@@ -707,33 +895,57 @@ fn action_import_credential_text(ctx: &VaultContext, req: &Value) -> Res<Value> 
     }
     let custom_name = req["name"].as_str().unwrap_or("").trim();
 
-    let items: Vec<Value> = match parsed_top {
+    let (items, is_sub2api_bundle): (Vec<Value>, bool) = match parsed_top {
         Value::Array(arr) => {
             if arr.is_empty() {
                 return Err("凭据数组为空".into());
             }
-            arr
+            (arr, false)
         }
-        Value::Object(_) => vec![parsed_top],
+        Value::Object(mut map) => {
+            if let Some(Value::Array(arr)) = map.remove("accounts") {
+                if arr.is_empty() {
+                    return Err("凭据文件中的 accounts 列表为空".into());
+                }
+                (arr, true)
+            } else {
+                (vec![Value::Object(map)], false)
+            }
+        }
         _ => return Err("不支持的凭据 JSON 结构".into()),
     };
 
     let mut doc = ctx.load_doc()?;
     let mut imported_ids = Vec::new();
+    let mut skipped_count = 0usize;
     let now = now_secs();
 
     for (idx, entry) in items.iter().enumerate() {
-        if !entry.is_object() {
+        let Some(entry_obj) = entry.as_object() else {
             return Err("凭据列表中包含无效条目".into());
-        }
+        };
+        let entry_driver = match detect_entry_driver(entry_obj) {
+            Some(Ok(detected)) => detected,
+            Some(Err(unsupported)) => {
+                if is_sub2api_bundle || items.len() > 1 {
+                    skipped_count += 1;
+                    continue;
+                }
+                return Err(format!(
+                    "暂不支持导入平台类型「{unsupported}」，目前仅支持 Codex 与 Antigravity"
+                )
+                .into());
+            }
+            None => driver,
+        };
         let raw_entry = serde_json::to_string(entry).map_err(|_| "凭据条目无效")?;
-        let cred_info = parse_credential(driver, &raw_entry)?;
+        let cred_info = parse_credential(entry_driver, &raw_entry)?;
 
         let existing_id = doc
             .accounts
             .iter()
             .find(|(_, acc)| {
-                acc.driver == driver
+                acc.driver == entry_driver
                     && (acc.identity == cred_info.identity
                         || acc.fingerprint == cred_info.fingerprint)
             })
@@ -758,7 +970,11 @@ fn action_import_credential_text(ctx: &VaultContext, req: &Value) -> Res<Value> 
         } else {
             format!(
                 "{} ({})",
-                if driver == "codex" { "Codex" } else { "AGY" },
+                if entry_driver == "codex" {
+                    "Codex"
+                } else {
+                    "AGY"
+                },
                 cred_info.hint
             )
         };
@@ -786,12 +1002,16 @@ fn action_import_credential_text(ctx: &VaultContext, req: &Value) -> Res<Value> 
                 name.clone()
             };
             let existing_keys: HashSet<String> = doc.accounts.keys().cloned().collect();
-            let id = sanitize_slug(driver, &format!("{driver}_{seed}"), &existing_keys);
+            let id = sanitize_slug(
+                entry_driver,
+                &format!("{entry_driver}_{seed}"),
+                &existing_keys,
+            );
             doc.accounts.insert(
                 id.clone(),
                 VaultEntry {
                     id: id.clone(),
-                    driver: driver.to_owned(),
+                    driver: entry_driver.to_owned(),
                     name,
                     route_key: route_key.to_owned(),
                     t3_instance_id: String::new(),
@@ -808,9 +1028,14 @@ fn action_import_credential_text(ctx: &VaultContext, req: &Value) -> Res<Value> 
         imported_ids.push(acc_id);
     }
 
+    if imported_ids.is_empty() {
+        return Err("文件中未找到可导入的 Codex 或 Antigravity 账号".into());
+    }
+
     ctx.save_doc(&doc)?;
     let mut state = public_state(ctx, &doc);
     state["importedIds"] = json!(imported_ids);
+    state["skippedCount"] = json!(skipped_count);
     Ok(state)
 }
 
@@ -1537,6 +1762,7 @@ pub fn run(req: Value) -> Res<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn test_ctx(dir: &Path) -> VaultContext {
         VaultContext {
@@ -1718,5 +1944,164 @@ mod tests {
 
         // Verify sample_agy helper works too
         assert!(parse_credential("antigravity", &sample_agy("x@y.com", "t")).is_ok());
+    }
+
+    #[test]
+    fn import_sub2api_and_cpa_codex_and_agy_formats_and_dedup() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(d.path());
+
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+        let body = URL_SAFE_NO_PAD.encode(r#"{"email":"demo_user@icloud.com"}"#);
+        let id_jwt = format!("{header}.{body}.sig");
+
+        // 1. sub2api export with mixed platforms: openai + antigravity + unsupported claude
+        let sub2api_json = json!({
+            "exported_at": "2026-12-14T09:22:00Z",
+            "proxies": [],
+            "accounts": [
+                {
+                    "name": "demo_user@icloud.com",
+                    "platform": "openai",
+                    "type": "oauth",
+                    "credentials": {
+                        "access_token": "acc-tok-1",
+                        "refresh_token": "ref-tok-1",
+                        "id_token": id_jwt,
+                        "chatgpt_account_id": "53025094-adf5-4f36-999f-edd7cb3ec956",
+                        "email": "demo_user@icloud.com",
+                        "plan_type": "plus"
+                    },
+                    "extra": {
+                        "email": "demo_user@icloud.com",
+                        "last_refresh": "2026-12-14T09:21:57+00:00"
+                    }
+                },
+                {
+                    "name": "agy_demo",
+                    "platform": "antigravity",
+                    "type": "oauth",
+                    "credentials": {
+                        "refresh_token": "1//0agy-sub2-ref",
+                        "access_token": "ya29.sub2",
+                        "email": "agy_user@gmail.com"
+                    }
+                },
+                {
+                    "name": "skip_claude",
+                    "platform": "claude",
+                    "type": "oauth",
+                    "credentials": {
+                        "access_token": "claude-tok"
+                    }
+                }
+            ]
+        });
+
+        let res1 = manage_with(
+            &ctx,
+            &json!({
+                "action": "import_credential_text",
+                "driver": "codex",
+                "name": "",
+                "routeKey": "codex",
+                "content": sub2api_json.to_string()
+            }),
+        )
+        .unwrap();
+        let ids1 = res1["importedIds"].as_array().unwrap();
+        assert_eq!(ids1.len(), 2);
+        assert_eq!(res1["skippedCount"], 1);
+
+        let codex_id = ids1[0].as_str().unwrap().to_owned();
+        let agy_id = ids1[1].as_str().unwrap().to_owned();
+
+        let codex_cred =
+            manage_with(&ctx, &json!({"action": "get_credential", "id": codex_id})).unwrap();
+        assert_eq!(codex_cred["driver"], "codex");
+        let codex_val: Value =
+            serde_json::from_str(codex_cred["credential"].as_str().unwrap()).unwrap();
+        assert!(codex_val["OPENAI_API_KEY"].is_null());
+        assert_eq!(codex_val["tokens"]["access_token"], "acc-tok-1");
+        assert_eq!(codex_val["tokens"]["refresh_token"], "ref-tok-1");
+        assert_eq!(
+            codex_val["tokens"]["account_id"],
+            "53025094-adf5-4f36-999f-edd7cb3ec956"
+        );
+        assert_eq!(codex_val["last_refresh"], "2026-12-14T09:21:57+00:00");
+
+        let agy_cred =
+            manage_with(&ctx, &json!({"action": "get_credential", "id": agy_id})).unwrap();
+        assert_eq!(agy_cred["driver"], "antigravity");
+        let agy_val: Value =
+            serde_json::from_str(agy_cred["credential"].as_str().unwrap()).unwrap();
+        assert_eq!(agy_val["auth_method"], "consumer");
+        assert_eq!(agy_val["token"]["refresh_token"], "1//0agy-sub2-ref");
+        assert_eq!(agy_val["id_token_email"], "agy_user@gmail.com");
+
+        // 2. CPA flat Codex JSON for the SAME account must normalize identically and deduplicate
+        // (even if dropdown was left on "antigravity", explicit type="codex" auto-detects Codex)
+        let cpa_codex = json!({
+            "access_token": "acc-tok-1",
+            "account_id": "53025094-adf5-4f36-999f-edd7cb3ec956",
+            "disabled": false,
+            "email": "demo_user@icloud.com",
+            "expired": "2026-12-24T09:21:57+00:00",
+            "id_token": id_jwt,
+            "last_refresh": "2026-12-14T09:21:57+00:00",
+            "refresh_token": "ref-tok-1",
+            "type": "codex"
+        });
+        let res2 = manage_with(
+            &ctx,
+            &json!({
+                "action": "import_credential_text",
+                "driver": "antigravity",
+                "name": "",
+                "routeKey": "",
+                "content": cpa_codex.to_string()
+            }),
+        )
+        .unwrap();
+        assert_eq!(res2["importedIds"].as_array().unwrap().len(), 1);
+        assert_eq!(res2["importedIds"][0].as_str().unwrap(), codex_id);
+        assert_eq!(res2["accounts"].as_array().unwrap().len(), 2);
+
+        // 3. CPA flat AGY/Gemini JSON
+        let cpa_agy = json!({
+            "type": "gemini",
+            "email": "second_agy@gmail.com",
+            "refresh_token": "1//0cpa-agy-ref",
+            "access_token": "ya29.cpa"
+        });
+        let res3 = manage_with(
+            &ctx,
+            &json!({
+                "action": "import_credential_text",
+                "driver": "codex",
+                "name": "",
+                "routeKey": "",
+                "content": cpa_agy.to_string()
+            }),
+        )
+        .unwrap();
+        assert_eq!(res3["accounts"].as_array().unwrap().len(), 3);
+        let new_agy_id = res3["importedIds"][0].as_str().unwrap();
+        let new_agy =
+            manage_with(&ctx, &json!({"action": "get_credential", "id": new_agy_id})).unwrap();
+        assert_eq!(new_agy["driver"], "antigravity");
+
+        // 4. Single unsupported platform must return a clear error
+        let bad = manage_with(
+            &ctx,
+            &json!({
+                "action": "import_credential_text",
+                "driver": "codex",
+                "name": "",
+                "routeKey": "",
+                "content": json!({"type": "claude", "access_token": "x"}).to_string()
+            }),
+        );
+        assert!(bad.is_err());
     }
 }
