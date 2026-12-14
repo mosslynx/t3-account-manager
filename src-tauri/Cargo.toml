@@ -1,0 +1,19 @@
+[package]
+name = "account-manager"
+version = "0.1.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+tauri = { version = "2", features = ["custom-protocol"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = {version = "1", features = ["preserve_order"]}
+url = "2"
+tempfile = "3"
+sha2 = "0.11"
+
+[profile.release]
+strip = true
+opt-level = 2
