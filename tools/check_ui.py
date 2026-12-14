@@ -275,7 +275,9 @@ with sync_playwright() as pw:
     p.get_by_text("添加线路", exact=False).click()
     assert L("input[name=label]").input_value() == ""
     assert L("input[name=host]").input_value() == ""
-    L(".dialog header button").click()
+    # Verify Escape key closes idle modal cleanly
+    p.keyboard.press("Escape")
+    L(".dialog").wait_for(state="hidden")
     # Test Environment Diagnostics & Proxy Mode modal
     L(".route").get_by_role("button", name="环境设置", exact=True).click()
     L(".dialog").get_by_role("button", name="直连静态 SOCKS5（无需 Clash）", exact=True).click()

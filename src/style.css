@@ -679,6 +679,15 @@ small,
 .route-card small svg {
   color: var(--paper);
 }
+.route-card b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.route-card small {
+  flex: none;
+}
 .route-card > strong {
   display: block;
   font:

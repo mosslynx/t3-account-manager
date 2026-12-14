@@ -69,6 +69,7 @@ type BundlePreview = {
   }[];
   routes: {
     key: string;
+    label?: string;
     mappedKey: string;
     localPort: number;
     host: string;
@@ -79,6 +80,17 @@ type BundlePreview = {
 
 const isDefaultSlot = (id: string) => id === "codex" || id === "antigravity";
 const driverLabel = (d: string) => (d === "codex" ? "Codex" : "Antigravity");
+
+function useEscapeClose(enabled: boolean, close: () => void) {
+  useEffect(() => {
+    if (!enabled) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [enabled, close]);
+}
 
 export function AccountsPanel({
   vault,
@@ -778,6 +790,7 @@ function AddAccountModal({
   const [filePaths, setFilePaths] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+  useEscapeClose(!submitting && !busy, close);
 
   const multiSelected = filePaths.length > 1;
   const baseName = (p: string) => p.split(/[\\/]/).pop() || p;
@@ -1049,6 +1062,7 @@ function EditAccountModal({
   const [routeKey, setRouteKey] = useState(account.routeKey);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  useEscapeClose(!saving && !busy, close);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -1152,6 +1166,7 @@ function DeleteAccountModal({
   );
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
+  useEscapeClose(!working && !busy, close);
   const defaultProtected = inT3 && isDefaultSlot(account.t3InstanceId);
 
   async function onlyRemoveT3() {
@@ -1286,6 +1301,7 @@ function BatchRouteModal({
   const [syncT3, setSyncT3] = useState(linkedCount > 0);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  useEscapeClose(!saving && !busy, close);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -1420,6 +1436,7 @@ function BatchDeleteModal({
   const [removeFromT3, setRemoveFromT3] = useState(removableT3Count > 0);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
+  useEscapeClose(!working && !busy, close);
 
   async function runDelete(mode: "t3_only" | "delete") {
     setWorking(true);
@@ -1558,6 +1575,7 @@ function ExportModal({
   const [outputPath, setOutputPath] = useState("");
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
+  useEscapeClose(!working && !busy, close);
 
   function toggle(id: string) {
     setSelected((prev) =>
@@ -1672,27 +1690,32 @@ function ExportModal({
             </button>
           </div>
           <div className="pick-list">
-            {accounts.map((a, i) => (
-              <label key={a.id} className="check-row">
-                <input
-                  type="checkbox"
-                  checked={selected.includes(a.id)}
-                  onChange={() => toggle(a.id)}
-                />
-                <span>
-                  <b>
-                    {hidden
-                      ? `${driverLabel(a.driver)} · ${String(i + 1).padStart(2, "0")}`
-                      : a.name}
-                  </b>
-                  <small>
-                    {" "}
-                    · {driverLabel(a.driver)}
-                    {a.routeKey ? ` · 线路 ${a.routeKey}` : ""}
-                  </small>
-                </span>
-              </label>
-            ))}
+            {accounts.map((a, i) => {
+              const rt = routes?.items.find((r) => r.key === a.routeKey);
+              return (
+                <label key={a.id} className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={selected.includes(a.id)}
+                    onChange={() => toggle(a.id)}
+                  />
+                  <span>
+                    <b>
+                      {hidden
+                        ? `${driverLabel(a.driver)} · ${String(i + 1).padStart(2, "0")}`
+                        : a.name}
+                    </b>
+                    <small>
+                      {" "}
+                      · {driverLabel(a.driver)}
+                      {a.routeKey
+                        ? ` · ${rt ? routeName(rt) : `线路 ${a.routeKey}`}`
+                        : ""}
+                    </small>
+                  </span>
+                </label>
+              );
+            })}
           </div>
 
           <label className="check-row">
@@ -1817,6 +1840,7 @@ function ImportModal({
   const [syncToT3, setSyncToT3] = useState(false);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
+  useEscapeClose(!working && !busy, close);
 
   async function pickInput() {
     try {
@@ -2003,8 +2027,8 @@ function ImportModal({
                   {preview.routes.map((r) => (
                     <div key={r.key} className="route-preview-item">
                       <span>
-                        {r.key} → {r.mappedKey || "端口已满"}（{r.host}:{r.port}
-                        ）
+                        {r.label ? `${r.label}（${r.key}）` : r.key} →{" "}
+                        {r.mappedKey || "端口已满"}（{r.host}:{r.port}）
                       </span>
                       <small>
                         {r.conflict === "same_upstream"

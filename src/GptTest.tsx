@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Gauge, RefreshCw, X } from "lucide-react";
 
@@ -23,6 +23,13 @@ export function GptTest({
   const [result, setResult] = useState<Result | null>(null);
   const [error, setError] = useState("");
   const [running, setRunning] = useState(false);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !running) close();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [running, close]);
   async function start() {
     if (running) return;
     setRunning(true);

@@ -169,6 +169,27 @@ function App() {
   );
   const summary = ["Codex", "Antigravity", "出口已验证"];
   const assigned = routeFor(routes, proxy);
+  const isDirectMode =
+    routes?.proxyMode === "direct" || envStatus?.config.proxyMode === "direct";
+  const frontPort = (
+    routes?.frontProxy ||
+    envStatus?.config.frontProxy ||
+    "http://127.0.0.1:7897"
+  )
+    .split(":")
+    .pop();
+  useEffect(() => {
+    if (!editing) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busy) {
+        edit(null);
+        err("");
+        tell("");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [editing, busy]);
   async function task(fn: () => Promise<void>) {
     setBusy(true);
     err("");
@@ -683,7 +704,9 @@ function App() {
               </label>
               <p>
                 {assigned
-                  ? "此入口依赖 Clash 7897，保存前将核验实际出口。"
+                  ? isDirectMode
+                    ? "此入口直连静态 SOCKS5（无需前置代理），保存前将核验实际出口。"
+                    : `此入口经前置代理（${frontPort || "7897"}）转发，保存前将核验实际出口。`
                   : "自定义代理和继承环境无法核验固定出口，将暂停额度查询。"}
                 仅填写无密码的代理地址。留空将移除实例代理并继承环境。保留
                 NO_PROXY。
@@ -714,7 +737,11 @@ function App() {
                   }
                   disabled={!proxy}
                 >
-                  {bridge(proxy) ? "检查两个端口" : "测试端口"}
+                  {bridge(proxy)
+                    ? isDirectMode
+                      ? "检查桥接端口"
+                      : "检查两个端口"
+                    : "测试端口"}
                 </button>
                 <button
                   className="primary"

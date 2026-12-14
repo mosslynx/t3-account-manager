@@ -1667,6 +1667,7 @@ fn plan_route_merge(
         }
         preview.push(json!({
             "key": old_key,
+            "label": sanitize_route_label(item["label"].as_str().unwrap_or("")),
             "mappedKey": mapped,
             "localPort": allowed_route_port(&mapped).unwrap_or(0),
             "host": host,

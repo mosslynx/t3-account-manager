@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { Network, RefreshCw, Settings2, ShieldCheck, X } from "lucide-react";
@@ -130,7 +130,7 @@ export function RoutePanel({
               }
             >
               <div>
-                <b>{routeName(r)}</b>
+                <b title={routeName(r)}>{routeName(r)}</b>
                 <small>{count} 个实例</small>
                 <button disabled={busy} onClick={() => edit(r)}>
                   编辑线路
@@ -200,6 +200,14 @@ export function RouteEditor({
     Number(portVal) === current?.port;
   const credsRequired =
     !current || !endpointUnchanged || Boolean(userVal) || Boolean(passVal);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busy) close();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [busy, close]);
 
   return (
     <div className="shade">
@@ -383,6 +391,14 @@ export function EnvSettingsModal({
   const [t3Home, setT3Home] = useState(initial.t3Home);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !saving && !busy) close();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [saving, busy, close]);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
