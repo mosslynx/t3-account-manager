@@ -17,8 +17,10 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-// Embed the vault helper so moving the exe cannot redirect credential operations.
+// Embed the vault helper and stream it over stdin to avoid Windows' 32,767-char argv limit
+// without writing any executable script file to disk.
 const VAULT_HELPER: &str = include_str!("../../tools/account_vault.py");
+const VAULT_BOOTSTRAP: &str = "import json,sys; p=json.loads(sys.stdin.buffer.read().decode('utf-8')); ns={'__name__':'account_vault'}; exec(compile(p['code'],'account_vault.py','exec'),ns); ns['desktop_request'](p['request'])";
 const T3_UNDO_FILE: &str = "account-manager-t3-undo.json";
 
 pub fn valid_instance_id(id: &str) -> bool {
@@ -68,7 +70,13 @@ fn run_vault(request: Value) -> Res<Value> {
         Some("pick_file") => 300,
         Some("export_bundle" | "inspect_bundle" | "import_bundle") => 90,
         Some(
-            "list" | "upsert" | "set_t3_link" | "delete" | "get_credential" | "capture_local"
+            "list"
+            | "upsert"
+            | "import_credential_text"
+            | "set_t3_link"
+            | "delete"
+            | "get_credential"
+            | "capture_local"
             | "switch_cli",
         ) => 40,
         _ => return Err("不支持的账号库操作".into()),
@@ -76,7 +84,7 @@ fn run_vault(request: Value) -> Res<Value> {
     let python = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("无法定位本机 Python")?)
         .join("Programs/Python/Python311/python.exe");
     let mut child = Command::new(python)
-        .args(["-I", "-X", "utf8", "-c", VAULT_HELPER, "desktop"])
+        .args(["-I", "-X", "utf8", "-c", VAULT_BOOTSTRAP])
         .creation_flags(0x08000000)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -91,7 +99,8 @@ fn run_vault(request: Value) -> Res<Value> {
             stdout.read_to_end(&mut bytes).map(|_| bytes)
         }
     });
-    let sender = thread::spawn(move || input.write_all(request.to_string().as_bytes()));
+    let payload = json!({"code": VAULT_HELPER, "request": request}).to_string();
+    let sender = thread::spawn(move || input.write_all(payload.as_bytes()));
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -199,6 +208,189 @@ fn build_instance_env(existing: Option<&Value>, driver: &str, proxy: Option<&str
         upsert_env_var(&mut env_list, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
     }
     env_list
+}
+
+fn default_agy_models() -> Value {
+    json!([
+        {
+            "slug": "gemini-4-neon",
+            "name": "Gemini 4 Neon",
+            "aliases": ["antigravity-default"],
+            "isCustom": false,
+            "isDefault": true,
+            "capabilities": {
+                "optionDescriptors": [
+                    {
+                        "id": "thought_level",
+                        "label": "Thinking Level",
+                        "type": "select",
+                        "options": [
+                            {"id": "low", "label": "Low"},
+                            {"id": "medium", "label": "Medium"},
+                            {"id": "high", "label": "High"},
+                            {"id": "xhigh", "label": "Extra"}
+                        ],
+                        "currentValue": "high",
+                        "role": "reasoning"
+                    }
+                ]
+            }
+        },
+        {
+            "slug": "gemini-4-carbon",
+            "name": "Gemini 4 Carbon",
+            "isCustom": false,
+            "capabilities": {"optionDescriptors": []}
+        },
+        {
+            "slug": "gemini-4-hydrogen",
+            "name": "Gemini 4 Hydrogen",
+            "isCustom": false,
+            "capabilities": {"optionDescriptors": []}
+        },
+        {
+            "slug": "claude-opus-5-5",
+            "name": "Claude Opus 5.5",
+            "isCustom": false,
+            "capabilities": {"optionDescriptors": []}
+        },
+        {
+            "slug": "claude-sonnet-5-5",
+            "name": "Claude Sonnet 5.5",
+            "isCustom": false,
+            "capabilities": {"optionDescriptors": []}
+        }
+    ])
+}
+
+fn find_ready_agy_cache_template(caches_dir: &Path) -> Option<Value> {
+    let preferred = caches_dir.join("antigravity.json");
+    let mut candidates = Vec::new();
+    if preferred.is_file() {
+        candidates.push(preferred);
+    }
+    if let Ok(entries) = fs::read_dir(caches_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("json")
+                && path.file_name().and_then(|s| s.to_str()) != Some("antigravity.json")
+            {
+                candidates.push(path);
+            }
+        }
+    }
+    for path in candidates {
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if val["driver"] == "antigravity"
+            && val["status"] == "ready"
+            && val["auth"]["status"] == "authenticated"
+            && val["models"]
+                .as_array()
+                .is_some_and(|models| !models.is_empty())
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+// T3 Code's AntigravityProvider passive health check skips opening a live ACP session on boot
+// and relies on `<T3CODE_HOME>/caches/<instanceId>.json` (`carrySavedAntigravityAccount` +
+// `mergeProviderModels` in ProviderRegistry.ts) to mark the instance ready with selectable models.
+fn seed_agy_status_cache(t3_dir: &Path, instance_id: &str, display_name: &str) -> Res<()> {
+    let Some(t3_root) = t3_dir.parent() else {
+        return Ok(());
+    };
+    let caches_dir = t3_root.join("caches");
+    ensure_real_dir(&caches_dir)?;
+    let target = caches_dir.join(format!("{instance_id}.json"));
+
+    let existing_ready = fs::read(&target)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .filter(|v| {
+            v["driver"] == "antigravity"
+                && v["status"] == "ready"
+                && v["auth"]["status"] == "authenticated"
+                && v["models"].as_array().is_some_and(|m| !m.is_empty())
+        });
+
+    let mut doc = if let Some(ready) = existing_ready {
+        ready
+    } else if let Some(template) = find_ready_agy_cache_template(&caches_dir) {
+        template
+    } else {
+        json!({
+            "displayName": display_name,
+            "showInteractionModeToggle": false,
+            "supportedRuntimeModes": [
+                "approval-required",
+                "auto-accept-edits",
+                "full-access"
+            ],
+            "enabled": true,
+            "installed": true,
+            "version": null,
+            "status": "ready",
+            "auth": {
+                "status": "authenticated",
+                "type": "oauth-personal",
+                "label": "Google account"
+            },
+            "setup": {
+                "canAuthenticate": true,
+                "canInstall": false
+            },
+            "checkedAt": "2026-01-01T00:00:00.000Z",
+            "models": default_agy_models(),
+            "slashCommands": [],
+            "skills": [],
+            "supportsConversationRollback": true,
+            "supportsTextGeneration": false,
+            "instanceId": instance_id,
+            "driver": "antigravity",
+            "continuation": {
+                "groupKey": format!("antigravity:instance:{instance_id}")
+            }
+        })
+    };
+
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("instanceId".into(), json!(instance_id));
+        obj.insert("driver".into(), json!("antigravity"));
+        obj.insert(
+            "displayName".into(),
+            json!(if is_default_slot(instance_id) {
+                "Antigravity"
+            } else {
+                display_name.trim()
+            }),
+        );
+        obj.insert("enabled".into(), json!(true));
+        obj.insert("installed".into(), json!(true));
+        obj.insert("status".into(), json!("ready"));
+        obj.insert(
+            "auth".into(),
+            json!({
+                "status": "authenticated",
+                "type": "oauth-personal",
+                "label": "Google account"
+            }),
+        );
+        obj.insert(
+            "continuation".into(),
+            json!({"groupKey": format!("antigravity:instance:{instance_id}")}),
+        );
+        obj.remove("message");
+        obj.remove("usageLimits");
+    }
+
+    write_json(&caches_dir, &target, &doc)
 }
 
 fn sync_instance_to_t3_in(
@@ -312,6 +504,7 @@ fn sync_instance_to_t3_in(
             sub_cfg.insert("authMethod".into(), json!("oauth-personal"));
         }
         obj.insert("config".into(), Value::Object(sub_cfg));
+        seed_agy_status_cache(t3_dir, instance_id, display_name)?;
     }
 
     let env_list = build_instance_env(existing.as_ref(), driver, proxy.as_deref());
@@ -388,6 +581,9 @@ fn remove_instance_from_t3_in(t3_dir: &Path, instance_id: &str) -> Res<()> {
     write_json(t3_dir, &t3_dir.join("settings.json"), &cfg)?;
     if read(t3_dir)? != cfg {
         return Err("回读不一致，请核对 T3 配置。".into());
+    }
+    if let Some(t3_root) = t3_dir.parent() {
+        let _ = fs::remove_file(t3_root.join("caches").join(format!("{instance_id}.json")));
     }
     Ok(())
 }
@@ -617,11 +813,11 @@ pub async fn vault_import_credential_file(
     tauri::async_runtime::spawn_blocking(move || {
         let content = fs::read_to_string(&file_path).map_err(|_| "无法读取所选凭据文件")?;
         run_vault(json!({
-            "action": "upsert",
+            "action": "import_credential_text",
             "driver": driver,
             "name": name,
             "routeKey": route_key,
-            "credential": content,
+            "content": content,
         }))
     })
     .await
@@ -964,6 +1160,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn embedded_vault_lists_via_python() {
+        let state = run_vault(json!({"action": "list"})).unwrap();
+        assert!(state["accounts"].is_array());
+        assert!(state["localCli"]["codex"].is_object());
+        assert!(state["localCli"]["antigravity"].is_object());
+    }
+
+    #[test]
     fn validates_t3_instance_id_and_route_mapping() {
         assert!(valid_instance_id("codex_work-1"));
         assert!(!valid_instance_id("1bad"));
@@ -1035,7 +1239,7 @@ mod tests {
         );
         assert!(profiles.join("codex_alpha").join("auth.json").is_file());
 
-        // Add AGY instance: writes both antigravity-acp and usage-home token files + authMethod + enabled
+        // Add AGY instance: writes both antigravity-acp and usage-home token files + authMethod + enabled + ready status cache
         sync_instance_to_t3_in(
             &t3_dir,
             &profiles,
@@ -1043,7 +1247,7 @@ mod tests {
             "antigravity",
             "Beta AGY",
             "antigravity",
-            r#"{"token":"xyz","auth_method":"oauth-personal","id_token_email":"b@example.com"}"#,
+            r#"{"token":"xyz","auth_method":"consumer","id_token_email":"b@example.com"}"#,
         )
         .unwrap();
         let after_agy = read(&t3_dir).unwrap();
@@ -1052,6 +1256,18 @@ mod tests {
             after_agy["providerInstances"]["agy_beta"]["config"]["authMethod"],
             "oauth-personal"
         );
+        let agy_cache_path = d.path().join("caches").join("agy_beta.json");
+        let agy_cache: Value = serde_json::from_slice(&fs::read(&agy_cache_path).unwrap()).unwrap();
+        assert_eq!(agy_cache["status"], "ready");
+        assert_eq!(agy_cache["auth"]["status"], "authenticated");
+        assert_eq!(agy_cache["instanceId"], "agy_beta");
+        assert_eq!(
+            agy_cache["continuation"]["groupKey"],
+            "antigravity:instance:agy_beta"
+        );
+        assert!(agy_cache["models"].as_array().unwrap().len() >= 4);
+        assert!(agy_cache.get("message").is_none());
+        assert!(agy_cache["auth"].get("email").is_none());
         let agy_root = t3_dir
             .join("providers")
             .join("antigravity")
@@ -1106,5 +1322,57 @@ mod tests {
             read(&t3_dir).unwrap()["providerInstances"]["codex_alpha"]["enabled"],
             false
         );
+
+        // Removing custom AGY cleans up its provider status cache
+        remove_instance_from_t3_in(&t3_dir, "agy_beta").unwrap();
+        assert!(!agy_cache_path.exists());
+    }
+
+    #[test]
+    fn agy_status_cache_clones_existing_ready_template_without_leaking_account_fields() {
+        let d = tempfile::tempdir().unwrap();
+        let t3_dir = d.path().join("userdata");
+        let caches = d.path().join("caches");
+        fs::create_dir_all(&t3_dir).unwrap();
+        fs::create_dir_all(&caches).unwrap();
+        let template = json!({
+            "displayName": "Antigravity",
+            "enabled": true,
+            "installed": true,
+            "version": "1.5.30",
+            "status": "ready",
+            "auth": {"status": "authenticated", "type": "oauth-personal", "label": "Google account", "email": "owner@example.com"},
+            "models": [{"slug": "gemini-4-neon", "name": "Gemini 4 Neon", "isCustom": false, "isDefault": true}],
+            "slashCommands": [{"name": "plan"}],
+            "usageLimits": {"windows": [{"id": "old"}]},
+            "instanceId": "antigravity",
+            "driver": "antigravity",
+            "continuation": {"groupKey": "antigravity:instance:antigravity"}
+        });
+        write_json(&caches, &caches.join("antigravity.json"), &template).unwrap();
+        // Existing warning cache (empty models) should be upgraded from template
+        write_json(
+            &caches,
+            &caches.join("agy_second.json"),
+            &json!({"driver": "antigravity", "instanceId": "agy_second", "status": "warning", "auth": {"status": "unknown"}, "models": [], "message": "not checked yet"}),
+        )
+        .unwrap();
+
+        seed_agy_status_cache(&t3_dir, "agy_second", "Second AGY").unwrap();
+        let seeded: Value =
+            serde_json::from_slice(&fs::read(caches.join("agy_second.json")).unwrap()).unwrap();
+        assert_eq!(seeded["instanceId"], "agy_second");
+        assert_eq!(seeded["displayName"], "Second AGY");
+        assert_eq!(seeded["status"], "ready");
+        assert_eq!(seeded["version"], "1.5.30");
+        assert_eq!(seeded["models"][0]["slug"], "gemini-4-neon");
+        assert_eq!(seeded["slashCommands"][0]["name"], "plan");
+        assert_eq!(
+            seeded["continuation"]["groupKey"],
+            "antigravity:instance:agy_second"
+        );
+        assert!(seeded["auth"].get("email").is_none());
+        assert!(seeded.get("message").is_none());
+        assert!(seeded.get("usageLimits").is_none());
     }
 }

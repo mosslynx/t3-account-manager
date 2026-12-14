@@ -153,15 +153,54 @@ def parse_credential(driver: str, raw_text: str) -> dict:
             "fingerprint": cred_hash,
             "identity": identity,
             "hint": hint,
+            "suggestedName": email,
         }
 
-    # antigravity
+    # antigravity:
+    # 1) Native CLI format: {"token": {"access_token": ..., "refresh_token": ...}, "auth_method": "consumer", "id_token_email": ...}
+    # 2) Simplified export format: {"email": "...", "refresh_token": "..."} -> normalize to native consumer format
     token = parsed.get("token")
-    alt = parsed.get("refresh_token") or parsed.get("access_token")
-    if not ((isinstance(token, str) and token.strip()) or (isinstance(alt, str) and alt.strip())):
+    has_nested_token = isinstance(token, dict) and any(
+        isinstance(token.get(k), str) and token.get(k).strip()
+        for k in ("access_token", "refresh_token", "id_token")
+    )
+    has_str_token = isinstance(token, str) and bool(token.strip())
+    raw_refresh = parsed.get("refresh_token")
+    raw_access = parsed.get("access_token")
+    has_alt = (isinstance(raw_refresh, str) and bool(raw_refresh.strip())) or (
+        isinstance(raw_access, str) and bool(raw_access.strip())
+    )
+    if not (has_nested_token or has_str_token or has_alt):
         raise VaultError("AGY antigravity-oauth-token 缺少有效令牌")
-    email = parsed.get("id_token_email") if isinstance(parsed.get("id_token_email"), str) else ""
-    email = email.strip()
+
+    email = ""
+    for k in ("id_token_email", "email"):
+        val = parsed.get(k)
+        if isinstance(val, str) and val.strip():
+            email = val.strip()
+            break
+
+    # Convert simplified {"email", "refresh_token"} JSON into native agy consumer credential format
+    if not has_nested_token and not has_str_token and isinstance(raw_refresh, str) and raw_refresh.strip():
+        normalized = {
+            "token": {
+                "access_token": raw_access.strip()
+                if isinstance(raw_access, str) and raw_access.strip()
+                else "expired",
+                "token_type": "Bearer",
+                "refresh_token": raw_refresh.strip(),
+                "expiry": "2000-01-01T00:00:00Z",
+                "expires_in": 3599,
+            },
+            "auth_method": "consumer",
+            "id_token_email": email,
+        }
+        stored_text = json.dumps(normalized, ensure_ascii=False)
+        canonical = json.dumps(normalized, ensure_ascii=False, sort_keys=True)
+        cred_hash = _sha256_hex(canonical.encode("utf-8"))
+    else:
+        stored_text = raw_text.strip()
+
     if email:
         identity = f"antigravity:email:{email.lower()}"
         hint = _mask_email(email)
@@ -169,10 +208,11 @@ def parse_credential(driver: str, raw_text: str) -> dict:
         identity = f"antigravity:hash:{cred_hash[:16]}"
         hint = "Google OAuth"
     return {
-        "credential": raw_text.strip(),
+        "credential": stored_text,
         "fingerprint": cred_hash,
         "identity": identity,
         "hint": hint,
+        "suggestedName": email,
     }
 
 
@@ -1050,12 +1090,107 @@ def action_pick_file(request: dict) -> dict:
         return {"path": None}
 
 
+def action_import_credential_text(request: dict) -> dict:
+    """Import a single credential JSON object or an array of credential objects (e.g. AGY refresh_token export)."""
+    driver = request.get("driver", "")
+    if driver not in DRIVERS:
+        raise VaultError("请选择 Codex 或 Antigravity")
+    raw_content = request.get("content", "")
+    if not isinstance(raw_content, str) or not raw_content.strip():
+        raise VaultError("凭据文件内容为空")
+    try:
+        parsed_top = json.loads(raw_content)
+    except Exception:
+        raise VaultError("凭据文件不是有效的 JSON 格式")
+
+    route_key = str(request.get("routeKey", "")).strip()
+    if route_key and route_key not in ALL_ROUTE_SLOTS:
+        raise VaultError("无效的静态线路标识")
+    custom_name = str(request.get("name", "")).strip()
+
+    if isinstance(parsed_top, list):
+        if not parsed_top:
+            raise VaultError("凭据数组为空")
+        items = parsed_top
+    elif isinstance(parsed_top, dict):
+        items = [parsed_top]
+    else:
+        raise VaultError("不支持的凭据 JSON 结构")
+
+    data = load_vault()
+    accounts = data["accounts"]
+    imported_ids = []
+    now = int(time.time())
+
+    for idx, entry in enumerate(items):
+        if not isinstance(entry, dict):
+            raise VaultError("凭据列表中包含无效条目")
+        cred_info = parse_credential(driver, json.dumps(entry, ensure_ascii=False))
+        # Match existing account by identity or fingerprint to avoid duplicates
+        existing_id = ""
+        for eid, eacc in accounts.items():
+            if eacc["driver"] == driver and (
+                eacc["identity"] == cred_info["identity"]
+                or eacc["fingerprint"] == cred_info["fingerprint"]
+            ):
+                existing_id = eid
+                break
+        suggested = str(entry.get("name") or cred_info.get("suggestedName") or "").strip()
+        if len(items) == 1 and custom_name:
+            name = custom_name
+        elif custom_name and len(items) > 1:
+            name = suggested or f"{custom_name} #{idx + 1}"
+        else:
+            name = suggested or f"{'Codex' if driver == 'codex' else 'AGY'} ({cred_info['hint']})"
+        name = name[:80]
+
+        if existing_id:
+            acc_id = existing_id
+            prev = accounts[acc_id]
+            accounts[acc_id] = {
+                **prev,
+                "name": custom_name if (len(items) == 1 and custom_name) else prev["name"],
+                "routeKey": route_key or prev.get("routeKey", ""),
+                "credential": cred_info["credential"],
+                "fingerprint": cred_info["fingerprint"],
+                "identity": cred_info["identity"],
+                "hint": cred_info["hint"],
+                "updatedAt": now,
+            }
+        else:
+            slug_seed = (
+                suggested.split("@")[0] if "@" in suggested else name
+            )
+            acc_id = sanitize_slug(driver, f"{driver}_{slug_seed}", set(accounts.keys()))
+            accounts[acc_id] = {
+                "id": acc_id,
+                "driver": driver,
+                "name": name,
+                "routeKey": route_key,
+                "t3InstanceId": "",
+                "credential": cred_info["credential"],
+                "fingerprint": cred_info["fingerprint"],
+                "identity": cred_info["identity"],
+                "hint": cred_info["hint"],
+                "createdAt": now,
+                "updatedAt": now,
+            }
+        imported_ids.append(acc_id)
+
+    save_vault(data)
+    state = public_state(data)
+    state["importedIds"] = imported_ids
+    return state
+
+
 def manage(request: dict) -> dict:
     action = request.get("action")
     if action == "list":
         return public_state(load_vault())
     if action == "upsert":
         return action_upsert(request)
+    if action == "import_credential_text":
+        return action_import_credential_text(request)
     if action == "set_t3_link":
         return action_set_t3_link(request)
     if action == "delete":
@@ -1077,9 +1212,8 @@ def manage(request: dict) -> dict:
     raise VaultError("未知的账号库操作")
 
 
-def desktop() -> None:
+def desktop_request(request: dict) -> None:
     VAULT_ROOT.mkdir(parents=True, exist_ok=True)
-    request = json.load(os.fdopen(0, "rb"))
     # File dialog does not require holding vault lock while waiting for user
     if request.get("action") == "pick_file":
         try:
@@ -1110,6 +1244,10 @@ def desktop() -> None:
     except (OSError, ValueError, KeyError, TypeError, pywintypes.error):
         result = {"error": "账号库忙或读写失败，请检查本机运行环境"}
     print(json.dumps(result, ensure_ascii=False))
+
+
+def desktop() -> None:
+    desktop_request(json.load(os.fdopen(0, "rb")))
 
 
 if __name__ == "__main__":

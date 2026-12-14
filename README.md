@@ -20,7 +20,7 @@ Windows 本地工具，用于统一管理 Codex 与 Antigravity（AGY）账号�
   - **AGY**：原子写入 `%USERPROFILE%\.gemini\antigravity-cli\antigravity-oauth-token` 并同步更新 Windows 凭据管理器中的 `gemini:antigravity` 条目，确保普通终端与 SSH/文件存储模式均立即生效。
 - **T3 Code 实例增删与同步**：
   - 严格按 T3 Code 源码契约执行：操作前检查 `server-owner.sqlite` 独占锁（需先完全退出 T3 桌面与后台服务），原子写入 `settings.json` 并回读校验，支持「撤销上次 T3 变更」。
-  - **加入 / 同步 T3**：Codex 在 `%USERPROFILE%\.codex-profiles\<id>` 写入实文件 `auth.json` 并设置独立 `homePath`；AGY 在 `userdata\providers\antigravity\<sha256(id)>\` 写入实文件 `antigravity-acp\antigravity-oauth-token`、`antigravity-acp\settings.json` 及 `usage-home\.gemini\antigravity-cli\antigravity-oauth-token`（避免符号链接），同时启用 `enabled: true` 与 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`。
+  - **加入 / 同步 T3**：Codex 在 `%USERPROFILE%\.codex-profiles\<id>` 写入实文件 `auth.json` 并设置独立 `homePath`；AGY 在 `userdata\providers\antigravity\<sha256(id)>\` 写入实文件 `antigravity-acp\antigravity-oauth-token`、`antigravity-acp\settings.json` 及 `usage-home\.gemini\antigravity-cli\antigravity-oauth-token`（避免符号链接），同时启用 `enabled: true`、`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`，并初始化 `%T3CODE_HOME%\caches\<id>.json` 状态缓存使 T3 启动后即可直接选择模型。
   - **分层删除**：支持「仅从 T3 移除（保留账号库并清理 `projectSettingsOverrides` 残留）」或「彻底删除账号」；默认基础槽位（`codex` / `antigravity`）受保护不可从 T3 删除。
 - **跨电脑导出 / 导入（`.t3pack`）**：
   - 导出支持勾选账号、**可选同时导出静态代理配置（关联线路或全部线路）**、以及可选导出后停用本机对应 T3 实例（避免两台电脑同时刷新 OAuth 互踢）。迁移包采用 `Scrypt + AES-256-GCM` 独立口令加密，剥离本机绝对路径。

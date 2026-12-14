@@ -550,7 +550,7 @@ function AddAccountModal({
         filter:
           driver === "codex"
             ? "Codex 凭据 (auth.json)\0*.json\0所有文件 (*.*)\0*.*\0"
-            : "AGY 凭据 (antigravity-oauth-token)\0*.*\0",
+            : "AGY 凭据 (*.json; antigravity-oauth-token)\0*.json;*\0所有文件 (*.*)\0*.*\0",
       });
       if (picked) setFilePath(picked);
     } catch (e) {
@@ -581,7 +581,7 @@ function AddAccountModal({
         next,
         mode === "login"
           ? `已完成登录并加密入库「${name.trim()}」。`
-          : `已导入凭据并加密入库「${name.trim()}」。`,
+          : `已导入凭据并加密入库${name.trim() ? `「${name.trim()}」` : ""}。`,
       );
     } catch (err) {
       setError(String(err));
@@ -644,13 +644,17 @@ function AddAccountModal({
             </select>
           </label>
           <label>
-            显示名称
+            显示名称{mode === "file" ? "（可选，留空自动使用邮箱）" : ""}
             <input
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="例如：工作账号 · 01"
+              placeholder={
+                mode === "file"
+                  ? "留空则自动读取凭据中的邮箱"
+                  : "例如：工作账号 · 01"
+              }
               maxLength={80}
-              required
+              required={mode === "login"}
             />
           </label>
           <label>
@@ -688,7 +692,7 @@ function AddAccountModal({
           <p>
             {mode === "login"
               ? "程序将在干净的临时目录注入所选代理并启动登录流程（AGY 自动启用文件存储模式），登录成功后立即加密入库并清理临时目录。"
-              : "仅校验并加密保存凭据内容，不拷贝历史对话数据库。"}
+              : "支持 auth.json、antigravity-oauth-token，以及含 email / refresh_token 的 AGY JSON 列表，自动转换并加密入库。"}
           </p>
           {error && (
             <div className="warning" role="alert">

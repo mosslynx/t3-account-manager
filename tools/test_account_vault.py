@@ -32,7 +32,13 @@ def codex_cred(email: str, token: str = "tok-codex-secret") -> str:
 def agy_cred(email: str, token: str = "tok-agy-secret") -> str:
     return json.dumps(
         {
-            "token": token,
+            "token": {
+                "access_token": token,
+                "token_type": "Bearer",
+                "refresh_token": "ref-" + token,
+                "expiry": "2026-12-14T15:00:00Z",
+                "expires_in": 3599,
+            },
             "auth_method": "oauth-personal",
             "id_token_email": email,
         }
@@ -172,6 +178,31 @@ class AccountVaultTests(unittest.TestCase):
             raw = b.read_bytes()
             self.assertNotIn(b"old-codex", raw)
             self.assertNotIn(b"old-agy-tok", raw)
+
+    def test_import_agy_refresh_token_array_converts_to_consumer_format(self):
+        raw_list = json.dumps(
+            [
+                {"email": "new1@gmail.com", "refresh_token": "1//0refresh-token-1"},
+                {"email": "new2@gmail.com", "refresh_token": "1//0refresh-token-2"},
+            ]
+        )
+        res = vault.manage(
+            {
+                "action": "import_credential_text",
+                "driver": "antigravity",
+                "name": "",
+                "routeKey": "antigravity",
+                "content": raw_list,
+            }
+        )
+        self.assertEqual(len(res["importedIds"]), 2)
+        self.assertEqual(len(res["accounts"]), 2)
+        self.assertNotIn("1//0refresh-token-1", json.dumps(res))
+        cred = vault.manage({"action": "get_credential", "id": res["importedIds"][0]})
+        parsed = json.loads(cred["credential"])
+        self.assertEqual(parsed["auth_method"], "consumer")
+        self.assertEqual(parsed["id_token_email"], "new1@gmail.com")
+        self.assertEqual(parsed["token"]["refresh_token"], "1//0refresh-token-1")
 
     def test_capture_local_cli(self):
         agy_dir = self.user_home / ".gemini" / "antigravity-cli"
