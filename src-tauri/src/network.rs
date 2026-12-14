@@ -56,7 +56,7 @@ pub async fn test_proxy(raw: String) -> Res<String> {
 }
 
 // Store only a single reversible change. Never duplicate the full T3 settings file.
-fn write_json(dir: &Path, path: &Path, value: &Value) -> Res<()> {
+pub(crate) fn write_json(dir: &Path, path: &Path, value: &Value) -> Res<()> {
     let mut f = NamedTempFile::new_in(dir).map_err(|_| "无法创建临时配置")?;
     let data = serde_json::to_vec_pretty(value).map_err(|_| "序列化失败")?;
     f.write_all(&data)

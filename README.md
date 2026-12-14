@@ -1,15 +1,30 @@
-# T3 Code 代理与用量管理器
+# T3 Code 代理、账号与用量管理器
 
-Windows 本地工具，自动读取 T3 Code 中的 Codex 和 Antigravity（AGY）实例，按实例绑定代理、核验出口并显示剩余额度。登录、添加实例和切换会话由 T3 Code 负责。管理器不导入、导出、添加或删除账号。刷新和查询额度不会发题，GPT 测试需要手动开始。
+Windows 本地工具，用于统一管理 Codex 与 Antigravity（AGY）账号库，支持一键切换本机 CLI 登录态、在 T3 Code 中增删与同步实例、按实例绑定静态代理、双站核验出口 IP、显示剩余额度，以及通过口令加密包（`.t3pack`）跨电脑导入导出账号与可选代理配置。刷新和查询额度不会发题，GPT 测试需要手动开始。
 
 ## 使用
 
 1. 先启动 Clash，确认本机 7897 端口可用，再打开 [Account Manager](release/account-manager.exe)。程序会按需启动专用桥接。
-2. 在「代理与用量」查看每个实例的出口 IP、验证状态和额度。黄绿色和紫色卡片用于筛选，橙色卡片统计已启用且通过核验的实例，点击可进入「网络配置」。眼睛按钮仅隐藏账号名，代理地址仍然可见。
-3. 新增 AGY 时，在 T3 中创建并登录独立实例。管理器同步后，完全退出 T3 桌面和后台服务，在对应行点击「绑定代理」。选择已有线路或先到「网络配置」添加一条线路，保存后再启动 T3。新增实例不会自动分配代理。
+2. 在「代理与用量」查看每个 T3 实例的出口 IP、验证状态和额度。黄绿色和紫色卡片用于筛选，橙色卡片统计已启用且通过核验的实例，点击可进入「网络配置」。眼睛按钮仅隐藏账号名与脱敏标识，代理地址仍然可见。
+3. 在「账号管理」点击「纳管本机」可将当前 T3 实例及本机 CLI 登录态收录进加密账号库；也可点击「新增账号」选择代理线路启动 CLI 登录或直接导入凭据文件（`auth.json` / `antigravity-oauth-token`）。
 4. 「刷新」会重新读取实例、核验出口并查询可用额度。行内刷新只查询该实例。没有打开编辑框且程序空闲时，每 15 秒检查一次 T3 实例配置，发现变化即刷新，约每 120 秒重新核验出口和更新额度。同步失败时保留上次列表，暂停查询和绑定。
 
-[首页](release/accounts.png) · [多个 AGY 实例](release/multi.png) · [出口告警](release/warning.png) · [网络配置](release/network.png)。预览均使用模拟数据。
+[首页](release/accounts.png) · [账号管理](release/vault.png) · [多个 AGY 实例](release/multi.png) · [出口告警](release/warning.png) · [网络配置](release/network.png)。预览均使用模拟数据。
+
+## 账号管理、本地 CLI 切换与跨电脑迁移
+
+- **加密账号库**：账号凭据以 Windows DPAPI 按当前用户加密保存于 `%LOCALAPPDATA%\T3AccountManager\accounts\vault.dpapi`，界面仅展示脱敏标识，不回显原始令牌。
+- **一键切换本地 CLI（Codex & AGY）**：
+  - 切换前自动将原本地 CLI 凭据加密备份至 `accounts\cli-backups\`（按类型保留最近 10 份）。
+  - **Codex**：原子写入 `%USERPROFILE%\.codex\auth.json`，不覆盖 `~/.codex/config.toml` 中的其他配置（若检测到 `requires_openai_auth = false` 会给出提示）。
+  - **AGY**：原子写入 `%USERPROFILE%\.gemini\antigravity-cli\antigravity-oauth-token` 并同步更新 Windows 凭据管理器中的 `gemini:antigravity` 条目，确保普通终端与 SSH/文件存储模式均立即生效。
+- **T3 Code 实例增删与同步**：
+  - 严格按 T3 Code 源码契约执行：操作前检查 `server-owner.sqlite` 独占锁（需先完全退出 T3 桌面与后台服务），原子写入 `settings.json` 并回读校验，支持「撤销上次 T3 变更」。
+  - **加入 / 同步 T3**：Codex 在 `%USERPROFILE%\.codex-profiles\<id>` 写入实文件 `auth.json` 并设置独立 `homePath`；AGY 在 `userdata\providers\antigravity\<sha256(id)>\` 写入实文件 `antigravity-acp\antigravity-oauth-token`、`antigravity-acp\settings.json` 及 `usage-home\.gemini\antigravity-cli\antigravity-oauth-token`（避免符号链接），同时启用 `enabled: true` 与 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`。
+  - **分层删除**：支持「仅从 T3 移除（保留账号库并清理 `projectSettingsOverrides` 残留）」或「彻底删除账号」；默认基础槽位（`codex` / `antigravity`）受保护不可从 T3 删除。
+- **跨电脑导出 / 导入（`.t3pack`）**：
+  - 导出支持勾选账号、**可选同时导出静态代理配置（关联线路或全部线路）**、以及可选导出后停用本机对应 T3 实例（避免两台电脑同时刷新 OAuth 互踢）。迁移包采用 `Scrypt + AES-256-GCM` 独立口令加密，剥离本机绝对路径。
+  - 新电脑导入时先口令解密预览，支持冲突策略（跳过 / 覆盖 / 另存副本），可选合并代理线路（按新电脑 DPAPI 重加密；同出口自动去重，端口占用自动重映射至 `18084–18099` 并自动更新账号绑定），并可一键同步添加到新电脑的 T3 Code。
 
 ## GPT 推理测试
 
@@ -34,12 +49,12 @@ Windows 本地工具，自动读取 T3 Code 中的 Codex 和 Antigravity（AGY�
 最多同时查询两个实例。停用和只读实例跳过查询。彩条显示剩余百分比，超过 30% 为绿色，超过 10% 至 30% 为黄色，10% 及以下为红色。5h 和周分别表示 5 小时窗口和周窗口。悬停查看本地重置时间，行内刷新按钮显示上次查询时间。倒计时每 15 秒更新，横线表示缺少有效时间，「待刷新」表示需重新查询才能确认重置后的额度。
 
 - Codex 通过本机 app-server 的 `account/rateLimits/read` 按实例目录查询。共享目录无法确认归属。登录异常只影响对应行。
-- AGY 按实例 ID 定位专用的 `usage-home` 目录，调用 `agy usage --json`，分组显示 Gemini 和 Claude/GPT。存在多个 AGY 时禁用本机默认额度，缺少独立目录或查询失败时提示检查对应实例，避免把同一份用量显示在多个账号下。
-- 仅有一个默认 AGY 实例，且专用目录不存在或登录检查返回失败时，可显示「本机 CLI · 未核实实例归属」。这份数据只能作为参考。多 AGY 的目录隔离与界面已通过测试，尚未用两个真实登录的 AGY 实例同时验证。
+- AGY 参照 T3 Code 源码逻辑，查询前按实例 ID 将 `antigravity-acp\antigravity-oauth-token` 同步至 `usage-home\.gemini\antigravity-cli\antigravity-oauth-token`，并注入 `SSH_CONNECTION` 与文件存储变量调用 `agy usage --json`，分组显示 Gemini 和 Claude/GPT。存在多个 AGY 时禁用本机默认额度回退，避免额度串号。
+- 仅有一个默认 AGY 实例且专用目录尚无凭据时，可回退显示「本机 CLI · 未核实实例归属」作为参考。
 
 ## 本机环境与线路维护
 
-管理器读取 `%T3CODE_HOME%\userdata\settings.json`，未设环境变量时使用 `%USERPROFILE%\.t3\userdata\settings.json`。程序内嵌桥接脚本，依赖本机 `%LOCALAPPDATA%\Programs\Python\Python311\python.exe`、pywin32、psutil、curl.exe 和 Clash Verge 的 verge-mihomo.exe。未添加开机启动项。
+管理器读取 `%T3CODE_HOME%\userdata\settings.json`，未设环境变量时使用 `%USERPROFILE%\.t3\userdata\settings.json`。程序内嵌桥接与账号库脚本，依赖本机 `%LOCALAPPDATA%\Programs\Python\Python311\python.exe`、pywin32、psutil、cryptography、curl.exe 和 Clash Verge 的 verge-mihomo.exe。未添加开机启动项。
 
 「添加线路」和「编辑线路」接受 SOCKS5 公网 IPv4、端口及认证信息。凭据由 Windows DPAPI 按当前用户加密，保存在 `%LOCALAPPDATA%\T3AccountManager\routes\upstreams.dpapi`。编辑时需要重新输入，界面不回显。保存会短暂重启专用桥接，双站验证通过后才替换加密配置，失败时尝试恢复原桥接。入口范围为 18082 至 18099。
 
@@ -47,13 +62,14 @@ Windows 本地工具，自动读取 T3 Code 中的 Codex 和 Antigravity（AGY�
 
 ## 构建与验证
 
-前端位于 `src/`，Rust 的实例读取、绑定、桥接调用和用量查询位于 `src-tauri/src/`，桥接逻辑位于 `tools/static_routes.py`。安装依赖后运行 `npm run package`，产物为 `src-tauri/target/release/account-manager.exe`，交付目录中的副本需要另行更新。
+前端位于 `src/`，Rust 的实例读取、绑定、账号同步、桥接调用和用量查询位于 `src-tauri/src/`，桥接与加密账号库脚本位于 `tools/static_routes.py` 和 `tools/account_vault.py`。安装依赖后运行 `npm run package`，产物为 `src-tauri/target/release/account-manager.exe`，交付目录中的副本需要另行更新。
 
 界面回归使用 Python Playwright 和 Chromium，自动生成预览图。带 `--include-ignored` 的 Rust 测试会访问本机真实线路和额度服务。
 
     npm run build
     python -X utf8 tools/check_ui.py
     python -X utf8 tools/test_static_routes.py
+    python -X utf8 tools/test_account_vault.py
     cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
     cargo test --release --locked --manifest-path src-tauri/Cargo.toml -- --include-ignored --skip diagnostic::tests::live_gpt
     cargo build --release --locked --manifest-path src-tauri/Cargo.toml

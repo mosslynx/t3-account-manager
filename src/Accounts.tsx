@@ -1,0 +1,1491 @@
+import { useState } from "react";
+import { createPortal } from "react-dom";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  Check,
+  CircleAlert,
+  Download,
+  FolderOpen,
+  KeyRound,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Terminal,
+  Trash2,
+  Triangle,
+  Undo2,
+  Upload,
+  X,
+} from "lucide-react";
+import { routeName, type Routes } from "./Routes";
+
+export type VaultAccount = {
+  id: string;
+  driver: "codex" | "antigravity";
+  name: string;
+  routeKey: string;
+  t3InstanceId: string;
+  hint: string;
+  identity: string;
+  fingerprint: string;
+  createdAt: number;
+  updatedAt: number;
+  localActive: boolean;
+};
+
+export type LocalCliInfo = {
+  present: boolean;
+  fingerprint: string;
+  identity: string;
+  hint: string;
+  matchedAccountId: string | null;
+  customAuthConfig?: boolean;
+  keyringSynced?: boolean;
+};
+
+export type VaultState = {
+  revision: string;
+  accounts: VaultAccount[];
+  localCli: {
+    codex: LocalCliInfo;
+    antigravity: LocalCliInfo;
+  };
+};
+
+type BundlePreview = {
+  exportedAt: number;
+  accounts: {
+    id: string;
+    driver: "codex" | "antigravity";
+    name: string;
+    routeKey: string;
+    hint: string;
+    conflict: "none" | "id" | "identity";
+    existingId: string;
+    existingName: string;
+  }[];
+  routes: {
+    key: string;
+    mappedKey: string;
+    localPort: number;
+    host: string;
+    port: number;
+    conflict: "none" | "same_upstream" | "port_taken";
+  }[];
+};
+
+const isDefaultSlot = (id: string) => id === "codex" || id === "antigravity";
+const driverLabel = (d: string) => (d === "codex" ? "Codex" : "Antigravity");
+
+export function AccountsPanel({
+  vault,
+  routes,
+  t3Ids,
+  hidden,
+  busy,
+  onVaultChange,
+  onReloadAll,
+  onNotify,
+  onError,
+  onModalChange,
+}: {
+  vault: VaultState | null;
+  routes: Routes | null;
+  t3Ids: Set<string>;
+  hidden: boolean;
+  busy: boolean;
+  onVaultChange: (next: VaultState) => void;
+  onReloadAll: () => Promise<void>;
+  onNotify: (msg: string) => void;
+  onError: (msg: string) => void;
+  onModalChange: (open: boolean) => void;
+}) {
+  const [filter, setFilter] = useState("全部");
+  const [query, setQuery] = useState("");
+  const [working, setWorking] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
+  const [editTarget, setEditTarget] = useState<VaultAccount | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<VaultAccount | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+
+  const disabled = busy || working;
+  const accounts = vault?.accounts ?? [];
+
+  function setModal(setter: () => void, open: boolean) {
+    setter();
+    onModalChange(open);
+  }
+
+  async function run(fn: () => Promise<void>) {
+    setWorking(true);
+    onError("");
+    onNotify("");
+    try {
+      await fn();
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  const displayName = (a: VaultAccount, idx: number) =>
+    hidden
+      ? `${driverLabel(a.driver)} · ${String(idx + 1).padStart(2, "0")}`
+      : a.name;
+
+  const displayHint = (a: VaultAccount) => (hidden ? "已隐藏" : a.hint);
+
+  const routeInfo = (rk: string) =>
+    routes?.items.find((r) => r.key === rk) ?? null;
+
+  const filtered = accounts.filter(
+    (a, idx) =>
+      (filter === "全部" || driverLabel(a.driver) === filter) &&
+      [
+        displayName(a, idx),
+        driverLabel(a.driver),
+        a.id,
+        displayHint(a),
+        routeInfo(a.routeKey)?.host ?? a.routeKey,
+      ]
+        .join(" ")
+        .toLowerCase()
+        .includes(query.trim().toLowerCase()),
+  );
+
+  const cliSummary = (driver: "codex" | "antigravity") => {
+    const info = vault?.localCli?.[driver];
+    if (!info || !info.present) return "未登录";
+    const matched = accounts.find((a) => a.id === info.matchedAccountId);
+    if (matched) {
+      const idx = accounts.indexOf(matched);
+      return displayName(matched, idx);
+    }
+    return hidden ? "未入库账号" : `未入库 (${info.hint || "本机"})`;
+  };
+
+  return (
+    <>
+      <div className="vault-banner">
+        <div className="vault-banner-top">
+          <div className="vault-banner-title">
+            <KeyRound />
+            <strong>账号库与 CLI 协同</strong>
+            <span className="vault-chip">
+              本地 Codex：{cliSummary("codex")}
+            </span>
+            <span className="vault-chip">
+              本地 AGY：{cliSummary("antigravity")}
+            </span>
+          </div>
+          <div className="vault-banner-actions">
+            <button
+              disabled={disabled}
+              onClick={() =>
+                void run(async () => {
+                  const res = await invoke<{
+                    imported: number;
+                    skipped: number;
+                    vault: VaultState;
+                  }>("vault_capture_existing");
+                  onVaultChange(res.vault);
+                  onNotify(
+                    `纳管完成：已收录 ${res.imported} 个账号` +
+                      (res.skipped
+                        ? `，跳过 ${res.skipped} 个未登录实例`
+                        : "") +
+                      "。",
+                  );
+                })
+              }
+            >
+              <RefreshCw className={working ? "spin" : ""} />
+              纳管本机
+            </button>
+            <button
+              disabled={disabled}
+              onClick={() => setModal(() => setAddOpen(true), true)}
+            >
+              <Plus />
+              新增账号
+            </button>
+            <button
+              disabled={disabled || accounts.length === 0}
+              onClick={() => setModal(() => setExportOpen(true), true)}
+            >
+              <Upload />
+              导出
+            </button>
+            <button
+              disabled={disabled}
+              onClick={() => setModal(() => setImportOpen(true), true)}
+            >
+              <Download />
+              导入
+            </button>
+          </div>
+        </div>
+        <p>
+          凭据以 Windows DPAPI 加密保存于本机账号库。可一键切换本地 Codex / AGY
+          CLI、同步增删 T3 Code 实例，或打包加密迁移到新电脑。
+        </p>
+      </div>
+
+      {vault?.localCli?.codex?.customAuthConfig && (
+        <div className="tip">
+          <CircleAlert />
+          检测到 ~/.codex/config.toml 设置了 requires_openai_auth =
+          false。切换本地 Codex CLI 仅更新 auth.json，不会改动你的 config.toml。
+        </div>
+      )}
+
+      <div className="filters">
+        {["全部", "Codex", "Antigravity"].map((f) => (
+          <button
+            key={f}
+            aria-pressed={filter === f}
+            onClick={() => setFilter(f)}
+          >
+            {f}
+          </button>
+        ))}
+        <button
+          className="undo-t3"
+          disabled={disabled}
+          title="撤销最近一次通过账号管理写入的 T3 实例变更"
+          onClick={() => {
+            if (!window.confirm("撤销最近一次 T3 实例添加/移除操作？")) return;
+            void run(async () => {
+              const id = await invoke<string>("vault_undo_t3");
+              await onReloadAll();
+              onNotify(`已撤销 T3 实例 ${id} 的最近一次变更。`);
+            });
+          }}
+        >
+          <Undo2 />
+          撤销上次 T3 变更
+        </button>
+        <label className="search">
+          <Search />
+          <input
+            type="search"
+            placeholder="搜索账号、标识或线路"
+            aria-label="搜索账号、标识或线路"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </label>
+      </div>
+
+      <div className="panel directory vault-list">
+        <div className="row titles">
+          <span>账号名称</span>
+          <span>绑定线路</span>
+          <span>部署状态</span>
+          <span>操作</span>
+        </div>
+        {filtered.map((a) => {
+          const idx = accounts.indexOf(a);
+          const name = displayName(a, idx);
+          const rt = routeInfo(a.routeKey);
+          const inT3 = !!a.t3InstanceId && t3Ids.has(a.t3InstanceId);
+          return (
+            <article key={a.id} className={"row " + a.driver}>
+              <div className="identity">
+                <div className={"logo " + a.driver}>
+                  {a.driver === "codex" ? (
+                    <Terminal size={20} />
+                  ) : (
+                    <Triangle size={18} />
+                  )}
+                </div>
+                <div className="name">
+                  <strong title={name}>{name}</strong>
+                  <small>
+                    {driverLabel(a.driver)} · {displayHint(a)}
+                  </small>
+                </div>
+              </div>
+              <div className="net">
+                <span>
+                  {rt
+                    ? `${routeName(rt)}`
+                    : a.routeKey
+                      ? a.routeKey
+                      : "未指定线路"}
+                </span>
+                <small>
+                  {rt ? `${rt.host}:${rt.port}` : "可编辑绑定静态出口"}
+                </small>
+              </div>
+              <div className="deploy-tags">
+                <span
+                  className={"pill " + (a.localActive ? "pill-active" : "")}
+                >
+                  {a.localActive ? "当前本地 CLI" : "本地未激活"}
+                </span>
+                <span className={"pill " + (inT3 ? "pill-t3" : "")}>
+                  {inT3 ? `T3 · ${a.t3InstanceId}` : "未加入 T3"}
+                </span>
+              </div>
+              <div className="vault-row-actions">
+                <button
+                  className="action cli-btn"
+                  disabled={disabled || a.localActive}
+                  title={
+                    a.localActive
+                      ? "已是当前本机 CLI 账号"
+                      : `将本机 ${driverLabel(a.driver)} CLI 切换为此账号`
+                  }
+                  onClick={() =>
+                    void run(async () => {
+                      const res = await invoke<
+                        VaultState & { backupSaved?: boolean; notice?: string }
+                      >("vault_switch_cli", { id: a.id });
+                      onVaultChange(res);
+                      const portTip = rt
+                        ? ` 建议本机终端配合代理 http://127.0.0.1:${rt.local} 使用。`
+                        : "";
+                      const backupTip = res.backupSaved
+                        ? " 原登录凭据已加密备份。"
+                        : "";
+                      const extra = res.notice ? ` ${res.notice}` : "";
+                      onNotify(
+                        `已切换本机 ${driverLabel(a.driver)} CLI 到「${name}」。${backupTip}${portTip}${extra}`,
+                      );
+                    })
+                  }
+                >
+                  {a.localActive ? "当前 CLI" : "切本地 CLI"}
+                </button>
+                <button
+                  className="action"
+                  disabled={disabled}
+                  title={
+                    inT3
+                      ? "将账号库中的凭据、名称与线路同步更新到 T3 Code（需先退出 T3）"
+                      : "将该账号添加到 T3 Code 实例列表（需先退出 T3）"
+                  }
+                  onClick={() =>
+                    void run(async () => {
+                      const next = await invoke<VaultState>(
+                        "vault_sync_to_t3",
+                        {
+                          id: a.id,
+                          targetInstanceId: a.t3InstanceId || null,
+                        },
+                      );
+                      onVaultChange(next);
+                      await onReloadAll();
+                      onNotify(
+                        inT3
+                          ? `已同步更新 T3 实例「${name}」。启动 T3 后生效。`
+                          : `已添加「${name}」到 T3 Code。启动 T3 后即可使用。`,
+                      );
+                    })
+                  }
+                >
+                  {inT3 ? "同步 T3" : "加入 T3"}
+                </button>
+                <button
+                  className="icon-btn"
+                  disabled={disabled}
+                  aria-label={"编辑 " + name}
+                  title="编辑名称与线路"
+                  onClick={() => setModal(() => setEditTarget(a), true)}
+                >
+                  <Pencil />
+                </button>
+                <button
+                  className="icon-btn danger-btn"
+                  disabled={disabled}
+                  aria-label={"删除 " + name}
+                  title="移除或删除账号"
+                  onClick={() => setModal(() => setDeleteTarget(a), true)}
+                >
+                  <Trash2 />
+                </button>
+              </div>
+            </article>
+          );
+        })}
+        {!filtered.length && !disabled && (
+          <div className="empty">
+            <KeyRound />
+            {!accounts.length
+              ? "账号库暂无记录，可点击「纳管本机」收录已有 T3/CLI 账号，或「新增账号 / 导入」。"
+              : "没有符合条件的账号"}
+          </div>
+        )}
+      </div>
+
+      <p className="footnote">
+        <ShieldCheck />
+        修改 T3 实例前请先完全退出 T3 桌面与后台服务。切换本地 AGY CLI
+        会同步更新文件凭据与系统凭据管理器，确保普通终端立即生效。
+      </p>
+
+      {addOpen &&
+        createPortal(
+          <AddAccountModal
+            routes={routes}
+            busy={disabled}
+            close={() => setModal(() => setAddOpen(false), false)}
+            onDone={async (next, msg) => {
+              onVaultChange(next);
+              setModal(() => setAddOpen(false), false);
+              onNotify(msg);
+            }}
+          />,
+          document.body,
+        )}
+
+      {editTarget &&
+        vault &&
+        createPortal(
+          <EditAccountModal
+            account={editTarget}
+            routes={routes}
+            revision={vault.revision}
+            busy={disabled}
+            close={() => setModal(() => setEditTarget(null), false)}
+            onDone={(next) => {
+              onVaultChange(next);
+              setModal(() => setEditTarget(null), false);
+              onNotify(
+                "已更新账号库记录。如已加入 T3，可点击「同步 T3」应用变更。",
+              );
+            }}
+          />,
+          document.body,
+        )}
+
+      {deleteTarget &&
+        vault &&
+        createPortal(
+          <DeleteAccountModal
+            account={deleteTarget}
+            inT3={
+              !!deleteTarget.t3InstanceId &&
+              t3Ids.has(deleteTarget.t3InstanceId)
+            }
+            revision={vault.revision}
+            busy={disabled}
+            close={() => setModal(() => setDeleteTarget(null), false)}
+            onDone={async (next, msg) => {
+              onVaultChange(next);
+              setModal(() => setDeleteTarget(null), false);
+              await onReloadAll();
+              onNotify(msg);
+            }}
+          />,
+          document.body,
+        )}
+
+      {exportOpen &&
+        vault &&
+        createPortal(
+          <ExportModal
+            accounts={accounts}
+            routes={routes}
+            t3Ids={t3Ids}
+            hidden={hidden}
+            busy={disabled}
+            close={() => setModal(() => setExportOpen(false), false)}
+            onDone={async (msg) => {
+              setModal(() => setExportOpen(false), false);
+              await onReloadAll();
+              onNotify(msg);
+            }}
+          />,
+          document.body,
+        )}
+
+      {importOpen &&
+        createPortal(
+          <ImportModal
+            busy={disabled}
+            close={() => setModal(() => setImportOpen(false), false)}
+            onDone={async (next, msg) => {
+              onVaultChange(next);
+              setModal(() => setImportOpen(false), false);
+              await onReloadAll();
+              onNotify(msg);
+            }}
+          />,
+          document.body,
+        )}
+    </>
+  );
+}
+
+function AddAccountModal({
+  routes,
+  busy,
+  close,
+  onDone,
+}: {
+  routes: Routes | null;
+  busy: boolean;
+  close: () => void;
+  onDone: (next: VaultState, msg: string) => Promise<void>;
+}) {
+  const [mode, setMode] = useState<"login" | "file">("login");
+  const [driver, setDriver] = useState<"codex" | "antigravity">("codex");
+  const [name, setName] = useState("");
+  const [routeKey, setRouteKey] = useState("");
+  const [filePath, setFilePath] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
+
+  async function pickFile() {
+    try {
+      const picked = await invoke<string | null>("vault_pick_file", {
+        mode: "open",
+        defaultName: null,
+        filter:
+          driver === "codex"
+            ? "Codex 凭据 (auth.json)\0*.json\0所有文件 (*.*)\0*.*\0"
+            : "AGY 凭据 (antigravity-oauth-token)\0*.*\0",
+      });
+      if (picked) setFilePath(picked);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (submitting || busy) return;
+    setSubmitting(true);
+    setError("");
+    try {
+      const next =
+        mode === "login"
+          ? await invoke<VaultState>("vault_login_new", {
+              driver,
+              name: name.trim(),
+              routeKey,
+            })
+          : await invoke<VaultState>("vault_import_credential_file", {
+              driver,
+              name: name.trim(),
+              routeKey,
+              filePath: filePath.trim(),
+            });
+      await onDone(
+        next,
+        mode === "login"
+          ? `已完成登录并加密入库「${name.trim()}」。`
+          : `已导入凭据并加密入库「${name.trim()}」。`,
+      );
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div className="shade">
+      <form
+        role="dialog"
+        className="panel form dialog"
+        onSubmit={(e) => void submit(e)}
+      >
+        <header>
+          <h2>新增账号</h2>
+          <button
+            type="button"
+            aria-label="关闭"
+            disabled={submitting}
+            onClick={close}
+          >
+            <X />
+          </button>
+        </header>
+        <fieldset disabled={submitting || busy}>
+          <div className="mode-switch">
+            <button
+              type="button"
+              aria-pressed={mode === "login"}
+              onClick={() => {
+                setMode("login");
+                setError("");
+              }}
+            >
+              启动 CLI 登录
+            </button>
+            <button
+              type="button"
+              aria-pressed={mode === "file"}
+              onClick={() => {
+                setMode("file");
+                setError("");
+              }}
+            >
+              导入凭据文件
+            </button>
+          </div>
+          <label>
+            账号类型
+            <select
+              value={driver}
+              onChange={(e) =>
+                setDriver(e.target.value as "codex" | "antigravity")
+              }
+            >
+              <option value="codex">Codex</option>
+              <option value="antigravity">Antigravity (AGY)</option>
+            </select>
+          </label>
+          <label>
+            显示名称
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="例如：工作账号 · 01"
+              maxLength={80}
+              required
+            />
+          </label>
+          <label>
+            绑定静态线路（可选）
+            <select
+              value={routeKey}
+              onChange={(e) => setRouteKey(e.target.value)}
+            >
+              <option value="">暂不指定线路</option>
+              {routes?.items.map((r) => (
+                <option key={r.key} value={r.key}>
+                  {routeName(r)} · {r.host}:{r.port}
+                </option>
+              ))}
+            </select>
+          </label>
+          {mode === "file" && (
+            <label>
+              凭据文件路径（
+              {driver === "codex" ? "auth.json" : "antigravity-oauth-token"}）
+              <div className="file-row">
+                <input
+                  value={filePath}
+                  onChange={(e) => setFilePath(e.target.value)}
+                  placeholder="请选择凭据文件"
+                  required
+                />
+                <button type="button" onClick={() => void pickFile()}>
+                  <FolderOpen />
+                  浏览
+                </button>
+              </div>
+            </label>
+          )}
+          <p>
+            {mode === "login"
+              ? "程序将在干净的临时目录注入所选代理并启动登录流程（AGY 自动启用文件存储模式），登录成功后立即加密入库并清理临时目录。"
+              : "仅校验并加密保存凭据内容，不拷贝历史对话数据库。"}
+          </p>
+          {error && (
+            <div className="warning" role="alert">
+              {error}
+            </div>
+          )}
+          <div className="actions">
+            <button type="button" onClick={close}>
+              取消
+            </button>
+            <button type="submit" className="primary">
+              {submitting
+                ? mode === "login"
+                  ? "等待登录完成…"
+                  : "导入中…"
+                : mode === "login"
+                  ? "启动登录"
+                  : "验证并入库"}
+            </button>
+          </div>
+        </fieldset>
+      </form>
+    </div>
+  );
+}
+
+function EditAccountModal({
+  account,
+  routes,
+  revision,
+  busy,
+  close,
+  onDone,
+}: {
+  account: VaultAccount;
+  routes: Routes | null;
+  revision: string;
+  busy: boolean;
+  close: () => void;
+  onDone: (next: VaultState) => void;
+}) {
+  const [name, setName] = useState(account.name);
+  const [routeKey, setRouteKey] = useState(account.routeKey);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (saving || busy) return;
+    setSaving(true);
+    setError("");
+    try {
+      const next = await invoke<VaultState>("vault_update_account", {
+        id: account.id,
+        driver: account.driver,
+        name: name.trim(),
+        routeKey,
+        expectedRevision: revision,
+      });
+      onDone(next);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="shade">
+      <form
+        role="dialog"
+        className="panel form dialog"
+        onSubmit={(e) => void submit(e)}
+      >
+        <header>
+          <h2>编辑账号 · {account.name}</h2>
+          <button
+            type="button"
+            aria-label="关闭"
+            disabled={saving}
+            onClick={close}
+          >
+            <X />
+          </button>
+        </header>
+        <fieldset disabled={saving || busy}>
+          <label>
+            显示名称
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              maxLength={80}
+              required
+            />
+          </label>
+          <label>
+            绑定静态线路
+            <select
+              value={routeKey}
+              onChange={(e) => setRouteKey(e.target.value)}
+            >
+              <option value="">未指定线路</option>
+              {routes?.items.map((r) => (
+                <option key={r.key} value={r.key}>
+                  {routeName(r)} · {r.host}:{r.port}
+                </option>
+              ))}
+            </select>
+          </label>
+          {error && (
+            <div className="warning" role="alert">
+              {error}
+            </div>
+          )}
+          <div className="actions">
+            <button type="button" onClick={close}>
+              取消
+            </button>
+            <button type="submit" className="primary">
+              {saving ? "保存中…" : "保存修改"}
+            </button>
+          </div>
+        </fieldset>
+      </form>
+    </div>
+  );
+}
+
+function DeleteAccountModal({
+  account,
+  inT3,
+  revision,
+  busy,
+  close,
+  onDone,
+}: {
+  account: VaultAccount;
+  inT3: boolean;
+  revision: string;
+  busy: boolean;
+  close: () => void;
+  onDone: (next: VaultState, msg: string) => Promise<void>;
+}) {
+  const [removeFromT3, setRemoveFromT3] = useState(
+    inT3 && !isDefaultSlot(account.t3InstanceId),
+  );
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState("");
+  const defaultProtected = inT3 && isDefaultSlot(account.t3InstanceId);
+
+  async function onlyRemoveT3() {
+    setWorking(true);
+    setError("");
+    try {
+      const next = await invoke<VaultState>("vault_remove_from_t3", {
+        id: account.id,
+        t3InstanceId: account.t3InstanceId,
+      });
+      await onDone(
+        next,
+        `已从 T3 Code 移除实例「${account.t3InstanceId}」，账号库中仍保留备份。`,
+      );
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  async function deleteCompletely() {
+    setWorking(true);
+    setError("");
+    try {
+      const next = await invoke<VaultState>("vault_delete_account", {
+        id: account.id,
+        removeFromT3: removeFromT3 && !defaultProtected,
+        expectedRevision: revision,
+      });
+      await onDone(
+        next,
+        `已从账号库彻底删除「${account.name}」` +
+          (removeFromT3 && !defaultProtected
+            ? "，并已从 T3 Code 移除对应实例。"
+            : "。"),
+      );
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  return (
+    <div className="shade">
+      <section role="dialog" className="panel form dialog">
+        <header>
+          <h2>移除或删除 · {account.name}</h2>
+          <button
+            type="button"
+            aria-label="关闭"
+            disabled={working}
+            onClick={close}
+          >
+            <X />
+          </button>
+        </header>
+        <fieldset disabled={working || busy}>
+          <p>
+            你可以选择仅从 T3 Code
+            注销该实例（保留在账号库中随时可重新加入），或从账号库中彻底删除加密凭据。此操作不会删除历史聊天数据库。
+          </p>
+          {defaultProtected && (
+            <div className="tip">
+              <CircleAlert />
+              该账号关联了 T3 默认槽位（{account.t3InstanceId}），受保护不可从
+              T3 删除，仅支持从账号库删除记录。
+            </div>
+          )}
+          {inT3 && !defaultProtected && (
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={removeFromT3}
+                onChange={(e) => setRemoveFromT3(e.target.checked)}
+              />
+              <span>
+                彻底删除时同时从 T3 Code 移除实例（{account.t3InstanceId}）
+              </span>
+            </label>
+          )}
+          {error && (
+            <div className="warning" role="alert">
+              {error}
+            </div>
+          )}
+          <div className="actions">
+            <button type="button" onClick={close}>
+              取消
+            </button>
+            {inT3 && !defaultProtected && (
+              <button type="button" onClick={() => void onlyRemoveT3()}>
+                仅从 T3 移除
+              </button>
+            )}
+            <button
+              type="button"
+              className="danger-solid"
+              onClick={() => void deleteCompletely()}
+            >
+              {working ? "处理中…" : "彻底删除账号"}
+            </button>
+          </div>
+        </fieldset>
+      </section>
+    </div>
+  );
+}
+
+function ExportModal({
+  accounts,
+  routes,
+  t3Ids,
+  hidden,
+  busy,
+  close,
+  onDone,
+}: {
+  accounts: VaultAccount[];
+  routes: Routes | null;
+  t3Ids: Set<string>;
+  hidden: boolean;
+  busy: boolean;
+  close: () => void;
+  onDone: (msg: string) => Promise<void>;
+}) {
+  const [selected, setSelected] = useState<string[]>(() =>
+    accounts.map((a) => a.id),
+  );
+  const [includeRoutes, setIncludeRoutes] = useState(true);
+  const [routeScope, setRouteScope] = useState<"linked" | "all">("linked");
+  const [disableT3, setDisableT3] = useState(false);
+  const [passphrase, setPassphrase] = useState("");
+  const [confirmPass, setConfirmPass] = useState("");
+  const [outputPath, setOutputPath] = useState("");
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState("");
+
+  function toggle(id: string) {
+    setSelected((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  }
+
+  async function pickOutput() {
+    try {
+      const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+      const picked = await invoke<string | null>("vault_pick_file", {
+        mode: "save",
+        defaultName: `t3-accounts-${stamp}.t3pack`,
+        filter: "T3 账号迁移包 (*.t3pack)\0*.t3pack\0",
+      });
+      if (picked) setOutputPath(picked);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (working || busy) return;
+    if (!selected.length) {
+      setError("请至少勾选一个要导出的账号");
+      return;
+    }
+    if (passphrase.length < 6) {
+      setError("请设置至少 6 位迁移口令");
+      return;
+    }
+    if (passphrase !== confirmPass) {
+      setError("两次输入的迁移口令不一致");
+      return;
+    }
+    if (!outputPath.trim()) {
+      setError("请选择导出文件路径");
+      return;
+    }
+    setWorking(true);
+    setError("");
+    try {
+      const res = await invoke<{
+        path: string;
+        accountCount: number;
+        routeCount: number;
+        disabledT3Count: number;
+      }>("vault_export_bundle", {
+        accountIds: selected,
+        includeRoutes,
+        routeScope,
+        disableExportedT3: disableT3,
+        passphrase,
+        outputPath: outputPath.trim(),
+      });
+      await onDone(
+        `已加密导出 ${res.accountCount} 个账号` +
+          (res.routeCount ? `与 ${res.routeCount} 条静态代理线路` : "") +
+          (res.disabledT3Count
+            ? `，并已停用本机 ${res.disabledT3Count} 个 T3 实例`
+            : "") +
+          `。`,
+      );
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  const hasT3Linked = accounts.some(
+    (a) =>
+      selected.includes(a.id) && a.t3InstanceId && t3Ids.has(a.t3InstanceId),
+  );
+
+  return (
+    <div className="shade">
+      <form
+        role="dialog"
+        className="panel form dialog wide-dialog"
+        autoComplete="off"
+        onSubmit={(e) => void submit(e)}
+      >
+        <header>
+          <h2>导出加密迁移包（.t3pack）</h2>
+          <button
+            type="button"
+            aria-label="关闭"
+            disabled={working}
+            onClick={close}
+          >
+            <X />
+          </button>
+        </header>
+        <fieldset disabled={working || busy}>
+          <div className="select-header">
+            <span>
+              选择要导出的账号（{selected.length}/{accounts.length}）
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                setSelected(
+                  selected.length === accounts.length
+                    ? []
+                    : accounts.map((a) => a.id),
+                )
+              }
+            >
+              {selected.length === accounts.length ? "取消全选" : "全选"}
+            </button>
+          </div>
+          <div className="pick-list">
+            {accounts.map((a, i) => (
+              <label key={a.id} className="check-row">
+                <input
+                  type="checkbox"
+                  checked={selected.includes(a.id)}
+                  onChange={() => toggle(a.id)}
+                />
+                <span>
+                  <b>
+                    {hidden
+                      ? `${driverLabel(a.driver)} · ${String(i + 1).padStart(2, "0")}`
+                      : a.name}
+                  </b>
+                  <small>
+                    {" "}
+                    · {driverLabel(a.driver)}
+                    {a.routeKey ? ` · 线路 ${a.routeKey}` : ""}
+                  </small>
+                </span>
+              </label>
+            ))}
+          </div>
+
+          <label className="check-row">
+            <input
+              type="checkbox"
+              checked={includeRoutes}
+              disabled={!routes?.items.length}
+              onChange={(e) => setIncludeRoutes(e.target.checked)}
+            />
+            <span>
+              同时导出静态代理配置（SOCKS5
+              线路与加密凭据，新电脑导入后自动重建）
+            </span>
+          </label>
+          {includeRoutes && (routes?.items.length ?? 0) > 0 && (
+            <label>
+              代理配置导出范围
+              <select
+                value={routeScope}
+                onChange={(e) =>
+                  setRouteScope(e.target.value as "linked" | "all")
+                }
+              >
+                <option value="linked">仅导出所选账号绑定的线路</option>
+                <option value="all">导出本机全部静态代理线路</option>
+              </select>
+            </label>
+          )}
+          {hasT3Linked && (
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={disableT3}
+                onChange={(e) => setDisableT3(e.target.checked)}
+              />
+              <span>
+                导出后在本机停用对应 T3 实例（推荐：避免两台电脑同时刷新 OAuth
+                互踢，需先退出 T3）
+              </span>
+            </label>
+          )}
+
+          <div className="route-fields">
+            <label>
+              迁移加密口令（至少 6 位）
+              <input
+                type="password"
+                autoComplete="new-password"
+                value={passphrase}
+                onChange={(e) => setPassphrase(e.target.value)}
+                required
+              />
+            </label>
+            <label>
+              确认口令
+              <input
+                type="password"
+                autoComplete="new-password"
+                value={confirmPass}
+                onChange={(e) => setConfirmPass(e.target.value)}
+                required
+              />
+            </label>
+          </div>
+
+          <label>
+            保存位置
+            <div className="file-row">
+              <input
+                value={outputPath}
+                onChange={(e) => setOutputPath(e.target.value)}
+                placeholder="请选择 .t3pack 保存路径"
+                required
+              />
+              <button type="button" onClick={() => void pickOutput()}>
+                <FolderOpen />
+                浏览
+              </button>
+            </div>
+          </label>
+
+          <p>
+            使用 Scrypt + AES-256-GCM
+            独立口令加密，不含旧电脑绝对路径，可安全拷贝至新电脑导入。
+          </p>
+          {error && (
+            <div className="warning" role="alert">
+              {error}
+            </div>
+          )}
+          <div className="actions">
+            <button type="button" onClick={close}>
+              取消
+            </button>
+            <button type="submit" className="primary">
+              {working ? "加密导出中…" : "加密导出"}
+            </button>
+          </div>
+        </fieldset>
+      </form>
+    </div>
+  );
+}
+
+function ImportModal({
+  busy,
+  close,
+  onDone,
+}: {
+  busy: boolean;
+  close: () => void;
+  onDone: (next: VaultState, msg: string) => Promise<void>;
+}) {
+  const [inputPath, setInputPath] = useState("");
+  const [passphrase, setPassphrase] = useState("");
+  const [preview, setPreview] = useState<BundlePreview | null>(null);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [importRoutes, setImportRoutes] = useState(true);
+  const [conflictMode, setConflictMode] = useState<
+    "skip" | "overwrite" | "copy"
+  >("skip");
+  const [syncToT3, setSyncToT3] = useState(false);
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState("");
+
+  async function pickInput() {
+    try {
+      const picked = await invoke<string | null>("vault_pick_file", {
+        mode: "open",
+        defaultName: null,
+        filter: "T3 账号迁移包 (*.t3pack)\0*.t3pack\0所有文件 (*.*)\0*.*\0",
+      });
+      if (picked) {
+        setInputPath(picked);
+        setPreview(null);
+      }
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function inspect(e: React.FormEvent) {
+    e.preventDefault();
+    if (working || busy) return;
+    setWorking(true);
+    setError("");
+    try {
+      const res = await invoke<BundlePreview>("vault_inspect_bundle", {
+        inputPath: inputPath.trim(),
+        passphrase,
+      });
+      setPreview(res);
+      setSelected(res.accounts.map((a) => a.id));
+      setImportRoutes(res.routes.length > 0);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  async function doImport() {
+    if (working || busy || !preview) return;
+    setWorking(true);
+    setError("");
+    try {
+      const res = await invoke<{
+        importedAccounts: string[];
+        skippedAccounts: string[];
+        importedRoutes: number;
+        syncedT3: number;
+        syncWarning: string;
+        vault: VaultState;
+      }>("vault_import_bundle", {
+        inputPath: inputPath.trim(),
+        passphrase,
+        importRoutes: importRoutes && preview.routes.length > 0,
+        conflictMode,
+        syncToT3,
+        selectedIds: selected,
+      });
+      const parts = [
+        `已导入 ${res.importedAccounts.length} 个账号`,
+        res.skippedAccounts.length
+          ? `跳过 ${res.skippedAccounts.length} 个冲突账号`
+          : "",
+        res.importedRoutes ? `合并 ${res.importedRoutes} 条静态线路` : "",
+        res.syncedT3 ? `已同步 ${res.syncedT3} 个实例到 T3 Code` : "",
+        res.syncWarning ? `（T3 同步提示：${res.syncWarning}）` : "",
+      ].filter(Boolean);
+      await onDone(res.vault, parts.join("，") + "。");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  return (
+    <div className="shade">
+      <section role="dialog" className="panel form dialog wide-dialog">
+        <header>
+          <h2>导入加密迁移包（.t3pack）</h2>
+          <button
+            type="button"
+            aria-label="关闭"
+            disabled={working}
+            onClick={close}
+          >
+            <X />
+          </button>
+        </header>
+        {!preview ? (
+          <form autoComplete="off" onSubmit={(e) => void inspect(e)}>
+            <fieldset disabled={working || busy}>
+              <label>
+                迁移包文件
+                <div className="file-row">
+                  <input
+                    value={inputPath}
+                    onChange={(e) => setInputPath(e.target.value)}
+                    placeholder="请选择 .t3pack 文件"
+                    required
+                  />
+                  <button type="button" onClick={() => void pickInput()}>
+                    <FolderOpen />
+                    浏览
+                  </button>
+                </div>
+              </label>
+              <label>
+                迁移口令
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={passphrase}
+                  onChange={(e) => setPassphrase(e.target.value)}
+                  required
+                />
+              </label>
+              {error && (
+                <div className="warning" role="alert">
+                  {error}
+                </div>
+              )}
+              <div className="actions">
+                <button type="button" onClick={close}>
+                  取消
+                </button>
+                <button type="submit" className="primary">
+                  {working ? "解密中…" : "解密并预览"}
+                </button>
+              </div>
+            </fieldset>
+          </form>
+        ) : (
+          <fieldset disabled={working || busy}>
+            <div className="select-header">
+              <span>
+                包内账号（已选 {selected.length}/{preview.accounts.length}）
+              </span>
+              <button type="button" onClick={() => setPreview(null)}>
+                重新选择文件
+              </button>
+            </div>
+            <div className="pick-list">
+              {preview.accounts.map((a) => (
+                <label key={a.id} className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={selected.includes(a.id)}
+                    onChange={() =>
+                      setSelected((prev) =>
+                        prev.includes(a.id)
+                          ? prev.filter((x) => x !== a.id)
+                          : [...prev, a.id],
+                      )
+                    }
+                  />
+                  <span>
+                    <b>{a.name}</b>
+                    <small>
+                      {" "}
+                      · {driverLabel(a.driver)} · {a.hint}
+                      {a.conflict !== "none"
+                        ? ` · 冲突（已有 ${a.existingName}）`
+                        : ""}
+                    </small>
+                  </span>
+                </label>
+              ))}
+            </div>
+
+            {preview.routes.length > 0 && (
+              <>
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={importRoutes}
+                    onChange={(e) => setImportRoutes(e.target.checked)}
+                  />
+                  <span>
+                    同时导入静态代理配置（共 {preview.routes.length}{" "}
+                    条，端口冲突自动重映射至空闲端口）
+                  </span>
+                </label>
+                <div className="pick-list compact-list">
+                  {preview.routes.map((r) => (
+                    <div key={r.key} className="route-preview-item">
+                      <span>
+                        {r.key} → {r.mappedKey || "端口已满"}（{r.host}:{r.port}
+                        ）
+                      </span>
+                      <small>
+                        {r.conflict === "same_upstream"
+                          ? "复用已有同出口"
+                          : r.conflict === "port_taken"
+                            ? `重映射到 ${r.localPort}`
+                            : `端口 ${r.localPort}`}
+                      </small>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+
+            <label>
+              已有同名/同身份账号冲突策略
+              <select
+                value={conflictMode}
+                onChange={(e) =>
+                  setConflictMode(
+                    e.target.value as "skip" | "overwrite" | "copy",
+                  )
+                }
+              >
+                <option value="skip">跳过冲突账号（保留本机原有）</option>
+                <option value="overwrite">覆盖已有账号凭据</option>
+                <option value="copy">另存为新副本</option>
+              </select>
+            </label>
+
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={syncToT3}
+                onChange={(e) => setSyncToT3(e.target.checked)}
+              />
+              <span>导入后自动同步添加到本机 T3 Code（需先完全退出 T3）</span>
+            </label>
+
+            {error && (
+              <div className="warning" role="alert">
+                {error}
+              </div>
+            )}
+            <div className="actions">
+              <button type="button" onClick={close}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={
+                  selected.length === 0 &&
+                  !(importRoutes && preview.routes.length > 0)
+                }
+                onClick={() => void doImport()}
+              >
+                <Check />
+                {working ? "导入中…" : "确认导入"}
+              </button>
+            </div>
+          </fieldset>
+        )}
+      </section>
+    </div>
+  );
+}

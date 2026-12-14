@@ -17,8 +17,10 @@ import {
   EyeOff,
   ArrowUpRight,
   Gauge,
+  KeyRound,
   LockKeyhole,
 } from "lucide-react";
+import { AccountsPanel, type VaultState } from "./Accounts";
 import { Artwork } from "./Artwork";
 import { GptTest } from "./GptTest";
 import { Usage, useUsage } from "./Usage";
@@ -108,7 +110,7 @@ function Exit({
     </div>
   );
 }
-const tabs = ["代理与用量", "网络配置"];
+const tabs = ["代理与用量", "网络配置", "账号管理"];
 function Logo({ account: a }: { account: Account }) {
   return (
     <div className={"logo " + a.driver}>
@@ -132,7 +134,9 @@ function App() {
   const [routeEdit, editRoute] = useState<Route | "new" | null>(null);
   const [routeError, routeFail] = useState("");
   const [testing, test] = useState<Account | null>(null);
-  const modal = !!editing || !!routeEdit || !!testing;
+  const [vault, setVault] = useState<VaultState | null>(null);
+  const [vaultModal, setVaultModal] = useState(false);
+  const modal = !!editing || !!routeEdit || !!testing || vaultModal;
   const { instances } = data;
   const [checked, setChecked] = useState(0);
   const problems = instances.filter((a) => a.enabled && issue(a, routes));
@@ -189,6 +193,13 @@ function App() {
     setChecked(0);
     syncFail("无法同步 T3 实例，当前显示上次读取的列表。已暂停额度查询。");
   }
+  async function loadVault() {
+    try {
+      setVault(await invoke<VaultState>("vault_list"));
+    } catch {
+      // Keep previous vault state if unavailable
+    }
+  }
   async function load(next?: Catalog) {
     try {
       next ??= await invoke<Catalog>("catalog");
@@ -197,6 +208,7 @@ function App() {
       throw e;
     }
     await readRoutes("verify", next);
+    await loadVault();
     syncFail("");
   }
   useEffect(() => {
@@ -250,7 +262,7 @@ function App() {
           Account<span>Manager</span>
         </div>
         <nav>
-          {[Boxes, Network].map((Icon, i) => (
+          {[Boxes, Network, KeyRound].map((Icon, i) => (
             <button
               key={i}
               disabled={busy}
@@ -354,116 +366,137 @@ function App() {
             }}
           />
         )}
-        <div className="filters">
-          {page === 0 ? (
-            ["全部", "Codex", "Antigravity"].map((f) => (
-              <button
-                key={f}
-                aria-pressed={filter === f}
-                onClick={() => setFilter(f)}
-              >
-                {f}
-              </button>
-            ))
-          ) : (
-            <h2>实例网络</h2>
-          )}
-          <label className="search">
-            <Search />
-            <input
-              type="search"
-              placeholder="搜索账号或代理"
-              aria-label="搜索账号或代理"
-              value={query}
-              onChange={(e) => search(e.target.value)}
-            />
-          </label>
-        </div>
-        <div className={"panel directory" + (page === 0 ? " accounts" : "")}>
-          <div className="row titles">
-            <span>账号名称</span>
-            {page === 0 && (
-              <span className="quota-heading">
-                模型剩余额度 · 重置倒计时
-                <small>悬停查看重置时间</small>
-              </span>
-            )}
-            <span>出口 IP · 状态</span>
-            {page === 1 && <span>实例状态</span>}
-            <span>操作</span>
-          </div>
-          {filtered.map((a) => (
-            <article key={a.id} className={"row " + a.driver}>
-              <div className="identity">
-                <Logo account={a} />
-                <div className="name">
-                  <strong title={title(a)}>{title(a)}</strong>
-                  <small>
-                    {page === 0 ? <Status account={a} /> : label(a)} · {a.mode}
-                  </small>
-                </div>
-              </div>
-              {page === 0 && (
-                <Usage account={a} name={title(a)} usage={usage} />
-              )}
-              <Exit account={a} routes={routes} />
-              {page === 1 && <Status account={a} />}
-              <div className="row-actions">
-                {page === 0 && a.driver === "codex" && (
+        {page === 2 && (
+          <AccountsPanel
+            vault={vault}
+            routes={routes}
+            t3Ids={new Set(instances.map((a) => a.id))}
+            hidden={hidden}
+            busy={busy}
+            onVaultChange={setVault}
+            onReloadAll={() => task(load)}
+            onNotify={tell}
+            onError={err}
+            onModalChange={setVaultModal}
+          />
+        )}
+        {page !== 2 && (
+          <>
+            <div className="filters">
+              {page === 0 ? (
+                ["全部", "Codex", "Antigravity"].map((f) => (
                   <button
-                    className="gpt-action"
-                    title={
-                      issue(a, routes) ||
-                      (a.mode === "共享会话"
-                        ? "共享目录无法确认账号"
-                        : "GPT 推理测试")
-                    }
-                    disabled={
-                      busy ||
-                      !a.enabled ||
-                      !!issue(a, routes) ||
-                      a.mode === "共享会话"
-                    }
-                    onClick={() => test(a)}
+                    key={f}
+                    aria-pressed={filter === f}
+                    onClick={() => setFilter(f)}
                   >
-                    测 GPT
+                    {f}
                   </button>
+                ))
+              ) : (
+                <h2>实例网络</h2>
+              )}
+              <label className="search">
+                <Search />
+                <input
+                  type="search"
+                  placeholder="搜索账号或代理"
+                  aria-label="搜索账号或代理"
+                  value={query}
+                  onChange={(e) => search(e.target.value)}
+                />
+              </label>
+            </div>
+            <div
+              className={"panel directory" + (page === 0 ? " accounts" : "")}
+            >
+              <div className="row titles">
+                <span>账号名称</span>
+                {page === 0 && (
+                  <span className="quota-heading">
+                    模型剩余额度 · 重置倒计时
+                    <small>悬停查看重置时间</small>
+                  </span>
                 )}
-                <button
-                  className="action"
-                  disabled={busy || !!syncError || a.protected}
-                  onClick={() => bind(a)}
-                >
-                  绑定代理
-                  {(page === 1 || a.driver !== "codex") && <ArrowUpRight />}
-                </button>
+                <span>出口 IP · 状态</span>
+                {page === 1 && <span>实例状态</span>}
+                <span>操作</span>
               </div>
-            </article>
-          ))}
-          {!filtered.length && !busy && (
-            <div className="empty">
-              <Gauge />
-              {!instances.length
-                ? "未发现实例，请检查 T3 配置。"
-                : "没有符合条件的实例"}
-              {instances.length > 0 && (
-                <button
-                  onClick={() => {
-                    search("");
-                    setFilter("全部");
-                  }}
-                >
-                  清除筛选
-                </button>
+              {filtered.map((a) => (
+                <article key={a.id} className={"row " + a.driver}>
+                  <div className="identity">
+                    <Logo account={a} />
+                    <div className="name">
+                      <strong title={title(a)}>{title(a)}</strong>
+                      <small>
+                        {page === 0 ? <Status account={a} /> : label(a)} ·{" "}
+                        {a.mode}
+                      </small>
+                    </div>
+                  </div>
+                  {page === 0 && (
+                    <Usage account={a} name={title(a)} usage={usage} />
+                  )}
+                  <Exit account={a} routes={routes} />
+                  {page === 1 && <Status account={a} />}
+                  <div className="row-actions">
+                    {page === 0 && a.driver === "codex" && (
+                      <button
+                        className="gpt-action"
+                        title={
+                          issue(a, routes) ||
+                          (a.mode === "共享会话"
+                            ? "共享目录无法确认账号"
+                            : "GPT 推理测试")
+                        }
+                        disabled={
+                          busy ||
+                          !a.enabled ||
+                          !!issue(a, routes) ||
+                          a.mode === "共享会话"
+                        }
+                        onClick={() => test(a)}
+                      >
+                        测 GPT
+                      </button>
+                    )}
+                    <button
+                      className="action"
+                      disabled={busy || !!syncError || a.protected}
+                      onClick={() => bind(a)}
+                    >
+                      绑定代理
+                      {(page === 1 || a.driver !== "codex") && <ArrowUpRight />}
+                    </button>
+                  </div>
+                </article>
+              ))}
+              {!filtered.length && !busy && (
+                <div className="empty">
+                  <Gauge />
+                  {!instances.length
+                    ? "未发现实例，请检查 T3 配置。"
+                    : "没有符合条件的实例"}
+                  {instances.length > 0 && (
+                    <button
+                      onClick={() => {
+                        search("");
+                        setFilter("全部");
+                      }}
+                    >
+                      清除筛选
+                    </button>
+                  )}
+                </div>
               )}
             </div>
-          )}
-        </div>
-        {page === 1 && (
-          <p className="footnote">
-            <LockKeyhole />
-            启用状态来自本机配置。请在 T3 中确认登录状态。
-          </p>
+            {page === 1 && (
+              <p className="footnote">
+                <LockKeyhole />
+                启用状态来自本机配置。请在 T3 中确认登录状态。
+              </p>
+            )}
+          </>
         )}
       </section>
       {testing && routes && (

@@ -86,7 +86,7 @@ fn parse_codex(v: &Value) -> Vec<Window> {
         .collect()
 }
 
-fn codex_exe() -> Res<PathBuf> {
+pub(crate) fn codex_exe() -> Res<PathBuf> {
     let paths = env::var_os("PATH").unwrap_or_default();
     for dir in env::split_paths(&paths).filter(|p| p.is_absolute()) {
         for file in [
@@ -207,10 +207,46 @@ pub struct Usage {
     local: bool,
 }
 
-fn agy_home(dir: &std::path::Path, id: &str) -> PathBuf {
+fn agy_profile_dir(dir: &std::path::Path, id: &str) -> PathBuf {
     dir.join("providers/antigravity")
         .join(crate::catalog::digest(id))
+}
+
+fn agy_home(dir: &std::path::Path, id: &str) -> PathBuf {
+    agy_profile_dir(dir, id).join("usage-home")
+}
+
+fn sync_agy_usage_token(dir: &std::path::Path, id: &str) -> bool {
+    let base = agy_profile_dir(dir, id);
+    let acp_token = base.join("antigravity-acp").join("antigravity-oauth-token");
+    let usage_token = base
         .join("usage-home")
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("antigravity-oauth-token");
+    if let Ok(meta) = std::fs::symlink_metadata(&acp_token) {
+        if !meta.file_type().is_symlink() && meta.is_file() {
+            if let Ok(bytes) = std::fs::read(&acp_token) {
+                if !bytes.is_empty() {
+                    if let Some(parent) = usage_token.parent() {
+                        if std::fs::create_dir_all(parent).is_ok()
+                            && !std::fs::symlink_metadata(&usage_token)
+                                .is_ok_and(|m| m.file_type().is_symlink())
+                        {
+                            let needs_write = std::fs::read(&usage_token)
+                                .map(|cur| cur != bytes)
+                                .unwrap_or(true);
+                            if !needs_write || std::fs::write(&usage_token, &bytes).is_ok() {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::fs::symlink_metadata(&usage_token)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
 }
 
 fn local_allowed(cfg: &Value, id: &str) -> bool {
@@ -225,35 +261,40 @@ fn local_allowed(cfg: &Value, id: &str) -> bool {
 }
 
 fn query_agy(mut cmd: Command, dir: &std::path::Path, id: &str, cfg: &Value) -> Res<Usage> {
+    let has_token = sync_agy_usage_token(dir, id);
     let profile = agy_home(dir, id);
     let fallback = local_allowed(cfg, id);
     cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
         .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
+        .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
         .env_remove("GEMINI_HOME");
     let mut local = false;
-    if profile.is_dir() {
+    if has_token && profile.is_dir() {
         cmd.current_dir(&profile)
             .env("HOME", &profile)
             .env("USERPROFILE", &profile);
-        if fallback {
-            let mut status = Command::new(cmd.get_program());
-            status
-                .current_dir(&profile)
-                .envs(cmd.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
-                .env_remove("GEMINI_HOME");
-            local = !execute(status.args(["login", "--status"]), 10)?.0;
-        }
+    } else if profile.is_dir() && fallback {
+        cmd.current_dir(&profile)
+            .env("HOME", &profile)
+            .env("USERPROFILE", &profile);
+        let mut status = Command::new(cmd.get_program());
+        status
+            .current_dir(&profile)
+            .envs(cmd.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+            .env_remove("GEMINI_HOME");
+        local = !execute(status.args(["login", "--status"]), 10)?.0;
     } else if fallback {
         local = true;
     } else {
-        return Err("请在 T3 完成该 AGY 实例登录和额度检查".into());
+        return Err("请在 T3 或账号管理中完成该 AGY 实例登录".into());
     }
     if local {
         let home = env::var_os("USERPROFILE").ok_or("无法定位本机用户目录")?;
         cmd.current_dir(&home)
             .env("HOME", &home)
             .env("USERPROFILE", &home)
+            .env_remove("SSH_CONNECTION")
             .env_remove("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
             .env_remove("AGY_ACP_FORCE_FILE_STORAGE");
     }
@@ -347,6 +388,21 @@ pub async fn read_usage(id: String, proxy: String) -> Res<Usage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn syncs_agy_acp_token_into_usage_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = agy_profile_dir(dir.path(), "agy_multi");
+        let acp_dir = base.join("antigravity-acp");
+        std::fs::create_dir_all(&acp_dir).unwrap();
+        let token =
+            br#"{"token":"sample","auth_method":"oauth-personal","id_token_email":"a@b.com"}"#;
+        std::fs::write(acp_dir.join("antigravity-oauth-token"), token).unwrap();
+        assert!(sync_agy_usage_token(dir.path(), "agy_multi"));
+        let copied = base.join("usage-home/.gemini/antigravity-cli/antigravity-oauth-token");
+        assert_eq!(std::fs::read(copied).unwrap(), token);
+        assert!(!sync_agy_usage_token(dir.path(), "missing_agy"));
+    }
+
     #[test]
     fn different_agy_instances_never_share_a_default_query() {
         let dir = std::path::Path::new("example");

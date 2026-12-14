@@ -16,8 +16,70 @@ with sync_playwright() as pw:
     p.on("pageerror", lambda e: errors.append(str(e)))
     p.add_init_script("""const instances=['Codex','工作账号 · Design','Studio Alpha','Dev Team','Antigravity'].map((name,i)=>({id:'a'+i,name,mode:i===4?'独立实例':i?'独立目录':'默认目录',driver:i===4?'antigravity':'codex',proxy:'http://127.0.0.1:'+(i===4?'18082':'18083'),enabled:true,protected:false}));
  window.mockInstances=instances;window.testRuns=[];
+ window.vaultAccounts=[
+   {id:'codex_design',driver:'codex',name:'工作账号 · Design',routeKey:'codex',t3InstanceId:'a1',hint:'de***@ex***.com',identity:'codex:1',fingerprint:'fp1',createdAt:1,updatedAt:1,localActive:true},
+   {id:'codex_studio',driver:'codex',name:'Studio Alpha',routeKey:'codex',t3InstanceId:'',hint:'st***@ex***.com',identity:'codex:2',fingerprint:'fp2',createdAt:1,updatedAt:1,localActive:false},
+   {id:'agy_main',driver:'antigravity',name:'Antigravity 主号',routeKey:'antigravity',t3InstanceId:'a4',hint:'ag***@gm***.com',identity:'agy:1',fingerprint:'fp3',createdAt:1,updatedAt:1,localActive:false}
+ ];
+ window.vaultEvents=[];
+ const vaultPayload=()=>({
+   revision:'v'+vaultAccounts.length,
+   accounts:structuredClone(vaultAccounts),
+   localCli:{
+     codex:{present:true,fingerprint:'fp1',identity:'codex:1',hint:'de***@ex***.com',matchedAccountId:vaultAccounts.find(a=>a.driver==='codex'&&a.localActive)?.id||null,customAuthConfig:false},
+     antigravity:{present:true,fingerprint:'fp3',identity:'agy:1',hint:'ag***@gm***.com',matchedAccountId:vaultAccounts.find(a=>a.driver==='antigravity'&&a.localActive)?.id||null,keyringSynced:true}
+   }
+ });
  window.calls=[];window.concurrent=0;window.peak=0;
  window.__TAURI_INTERNALS__={invoke:async (cmd, args)=>{
+ if(cmd==='vault_list')return vaultPayload();
+ if(cmd==='vault_capture_existing'){ vaultEvents.push('capture'); return {imported:2,skipped:0,vault:vaultPayload()}; }
+ if(cmd==='vault_switch_cli'){
+   const target=vaultAccounts.find(a=>a.id===args.id);
+   for(const a of vaultAccounts) if(a.driver===target.driver) a.localActive=a.id===args.id;
+   vaultEvents.push('switch:'+args.id);
+   return {...vaultPayload(),backupSaved:true,notice:''};
+ }
+ if(cmd==='vault_sync_to_t3'){
+   const target=vaultAccounts.find(a=>a.id===args.id);
+   target.t3InstanceId=args.targetInstanceId||target.id;
+   if(!instances.some(x=>x.id===target.t3InstanceId)) instances.push({id:target.t3InstanceId,name:target.name,mode:'独立目录',driver:target.driver,proxy:'http://127.0.0.1:18083',enabled:true,protected:false});
+   vaultEvents.push('sync:'+args.id);
+   return vaultPayload();
+ }
+ if(cmd==='vault_remove_from_t3'){
+   const target=vaultAccounts.find(a=>a.id===args.id);
+   if(target) target.t3InstanceId='';
+   const idx=instances.findIndex(x=>x.id===args.t3InstanceId);
+   if(idx>=0) instances.splice(idx,1);
+   vaultEvents.push('rmt3:'+args.t3InstanceId);
+   return vaultPayload();
+ }
+ if(cmd==='vault_delete_account'){
+   const idx=vaultAccounts.findIndex(a=>a.id===args.id);
+   if(idx>=0) vaultAccounts.splice(idx,1);
+   vaultEvents.push('del:'+args.id);
+   return vaultPayload();
+ }
+ if(cmd==='vault_import_credential_file'){
+   vaultAccounts.push({id:'codex_new',driver:args.driver,name:args.name,routeKey:args.routeKey||'',t3InstanceId:'',hint:'ne***@ex***.com',identity:'codex:new',fingerprint:'fpnew',createdAt:2,updatedAt:2,localActive:false});
+   vaultEvents.push('addfile:'+args.name);
+   return vaultPayload();
+ }
+ if(cmd==='vault_export_bundle'){
+   vaultEvents.push('export:'+args.includeRoutes+':'+args.accountIds.length);
+   return {path:args.outputPath,accountCount:args.accountIds.length,routeCount:args.includeRoutes?2:0,disabledT3Count:0};
+ }
+ if(cmd==='vault_inspect_bundle'){
+   return {exportedAt:1734150000,accounts:[{id:'codex_imp',driver:'codex',name:'新电脑 Codex',routeKey:'codex',hint:'im***@ex***.com',conflict:'none',existingId:'',existingName:''}],routes:[{key:'codex',mappedKey:'extra-18084',localPort:18084,host:'198.51.100.77',port:443,conflict:'port_taken'}]};
+ }
+ if(cmd==='vault_import_bundle'){
+   vaultAccounts.push({id:'codex_imp',driver:'codex',name:'新电脑 Codex',routeKey:args.importRoutes?'extra-18084':'',t3InstanceId:'',hint:'im***@ex***.com',identity:'codex:imp',fingerprint:'fpimp',createdAt:3,updatedAt:3,localActive:false});
+   vaultEvents.push('import:'+args.importRoutes+':'+args.conflictMode);
+   return {importedAccounts:['codex_imp'],skippedAccounts:[],importedRoutes:args.importRoutes?1:0,syncedT3:0,syncWarning:'',vault:vaultPayload()};
+ }
+ if(cmd==='vault_pick_file')return 'C:\\temp\\sample.t3pack';
+ if(cmd==='vault_undo_t3')return 'codex_studio';
  if(cmd==='test_gpt'){
    testRuns.push(args);
    await new Promise(done=>setTimeout(done,250));
@@ -87,8 +149,7 @@ with sync_playwright() as pw:
         )
 
     quotas_ready()
-    assert L("nav button").count() == 2
-    assert "切换" not in L("body").inner_text()
+    assert L("nav button").count() == 3
     assert L(".net small").first.inner_text() == "已验证 · 18083"
     assert L(".local-usage").count() == 1
     snap("accounts")
@@ -220,10 +281,60 @@ with sync_playwright() as pw:
     L(".topbar .actions button").last.click()
     L(".refresh-usage:enabled").nth(1).wait_for()
     assert L(".meter").count() == 6
+
+    # Verify new Accounts tab (vault, local CLI switch, T3 add/remove, export/import)
+    p.set_viewport_size({"width": 1100, "height": 750})
+    L("nav button").nth(2).click()
+    L(".vault-list article").first.wait_for()
+    assert L(".vault-list article").count() == 3
+    assert L(".workspace").evaluate("el=>el.scrollWidth<=el.clientWidth")
+    snap("vault")
+    # Switch local AGY CLI
+    L(".vault-list article.antigravity .cli-btn").click()
+    L(".notice").wait_for()
+    assert p.evaluate("vaultEvents.includes('switch:agy_main')")
+    # Sync Studio Alpha into T3 then remove only from T3
+    L(".vault-list article").nth(1).get_by_role("button", name="加入 T3", exact=True).click()
+    L(".notice").wait_for()
+    assert p.evaluate("vaultEvents.includes('sync:codex_studio')")
+    L(".vault-list article").nth(1).locator(".danger-btn").click()
+    L(".dialog").get_by_role("button", name="仅从 T3 移除", exact=True).click()
+    L(".dialog").wait_for(state="hidden")
+    assert p.evaluate("vaultEvents.includes('rmt3:codex_studio')")
+    # Add account via credential file
+    L(".vault-banner").get_by_role("button", name="新增账号", exact=True).click()
+    L(".dialog").get_by_role("button", name="导入凭据文件", exact=True).click()
+    L(".dialog input").nth(0).fill("测试导入号")
+    L(".dialog input").nth(1).fill("C:\\temp\\auth.json")
+    L(".dialog").get_by_role("button", name="验证并入库", exact=True).click()
+    L(".dialog").wait_for(state="hidden")
+    assert L(".vault-list article").count() == 4
+    # Export bundle with optional route config toggled on
+    L(".vault-banner").get_by_role("button", name="导出", exact=True).click()
+    L(".dialog input[type=password]").nth(0).fill("secret123")
+    L(".dialog input[type=password]").nth(1).fill("secret123")
+    L(".dialog .file-row input").fill("C:\\temp\\out.t3pack")
+    L(".dialog").get_by_role("button", name="加密导出", exact=True).click()
+    L(".dialog").wait_for(state="hidden")
+    assert p.evaluate("vaultEvents.includes('export:true:4')")
+    # Import bundle with preview & route remapping
+    L(".vault-banner").get_by_role("button", name="导入", exact=True).click()
+    L(".dialog .file-row input").fill("C:\\temp\\out.t3pack")
+    L(".dialog input[type=password]").fill("secret123")
+    L(".dialog").get_by_role("button", name="解密并预览", exact=True).click()
+    L(".dialog").get_by_text("重映射到 18084").wait_for()
+    L(".dialog").get_by_role("button", name="确认导入", exact=True).click()
+    L(".dialog").wait_for(state="hidden")
+    assert p.evaluate("vaultEvents.includes('import:true:skip')")
+    assert L(".vault-list article").count() == 5
+    # Verify 920x650 viewport has no horizontal overflow on Accounts tab
+    p.set_viewport_size({"width": 920, "height": 650})
+    assert L(".workspace").evaluate("el=>el.scrollWidth<=el.clientWidth")
+
     assert not errors, errors
     assert p.evaluate("testRuns.length===2")
     print(
-        "PASS quota, partial data, auth error, refresh, stale responses, concurrency, UI navigation, filter, search, mask, network, port failure, exit failure, multi-instance synchronization, dialog, sizing"
+        "PASS quota, partial data, auth error, refresh, stale responses, concurrency, UI navigation, filter, search, mask, network, port failure, exit failure, multi-instance synchronization, dialog, sizing, accounts vault, CLI switch, T3 sync, export/import"
     )
     b.close()
 server.shutdown()
