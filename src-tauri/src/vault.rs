@@ -1,0 +1,1722 @@
+use crate::{
+    accounts::valid_instance_id,
+    catalog::{digest, Res},
+    env_config,
+    routes::{
+        allowed_route_port, atomic_write_bytes, is_global_ipv4, load_routes_map_in,
+        ordered_route_keys, parse_route_entry, save_routes_map_in, stop_bridge_in,
+    },
+    win32::{cred_read_utf8, cred_write_utf8, dpapi_protect, dpapi_unprotect, pick_file_dialog},
+};
+use aes_gcm::{
+    aead::{rand_core::RngCore, Aead, KeyInit, OsRng, Payload},
+    Aes256Gcm, Nonce,
+};
+use base64::{
+    engine::general_purpose::STANDARD as B64, engine::general_purpose::URL_SAFE_NO_PAD, Engine,
+};
+use scrypt::{scrypt, Params as ScryptParams};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    env,
+    fs::{self, OpenOptions},
+    net::Ipv4Addr,
+    os::windows::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const AGY_CRED_TARGET: &str = "gemini:antigravity";
+const PACK_FORMAT: &str = "t3-account-pack";
+const PACK_VERSION: u64 = 1;
+const SCRYPT_LOG_N: u8 = 15; // N = 32768
+const SCRYPT_N: u32 = 32768;
+const SCRYPT_R: u32 = 8;
+const SCRYPT_P: u32 = 1;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultEntry {
+    pub id: String,
+    pub driver: String,
+    pub name: String,
+    #[serde(default)]
+    pub route_key: String,
+    #[serde(default)]
+    pub t3_instance_id: String,
+    pub credential: String,
+    #[serde(default)]
+    pub fingerprint: String,
+    #[serde(default)]
+    pub identity: String,
+    #[serde(default)]
+    pub hint: String,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct VaultDoc {
+    #[serde(default = "default_version")]
+    version: u64,
+    #[serde(default)]
+    accounts: BTreeMap<String, VaultEntry>,
+}
+
+fn default_version() -> u64 {
+    1
+}
+
+impl Default for VaultDoc {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            accounts: BTreeMap::new(),
+        }
+    }
+}
+
+pub struct VaultContext {
+    pub vault_root: PathBuf,
+    pub route_root: PathBuf,
+    pub user_home: PathBuf,
+    pub use_os_keyring: bool,
+    pub mock_keyring: Option<std::sync::Mutex<Option<String>>>,
+}
+
+impl VaultContext {
+    pub fn live() -> Res<Self> {
+        let app = env_config::app_root()?;
+        let user_home = env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .ok_or("找不到本机 USERPROFILE 目录")?;
+        Ok(Self {
+            vault_root: app.join("accounts"),
+            route_root: app.join("routes"),
+            user_home,
+            use_os_keyring: true,
+            mock_keyring: None,
+        })
+    }
+
+    fn vault_file(&self) -> PathBuf {
+        self.vault_root.join("vault.dpapi")
+    }
+
+    fn backup_dir(&self) -> PathBuf {
+        self.vault_root.join("cli-backups")
+    }
+
+    fn codex_auth_path(&self) -> PathBuf {
+        self.user_home.join(".codex").join("auth.json")
+    }
+
+    fn codex_config_path(&self) -> PathBuf {
+        self.user_home.join(".codex").join("config.toml")
+    }
+
+    fn agy_auth_path(&self) -> PathBuf {
+        self.user_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token")
+    }
+
+    fn read_agy_keyring(&self) -> Option<String> {
+        if self.use_os_keyring {
+            cred_read_utf8(AGY_CRED_TARGET)
+        } else {
+            self.mock_keyring
+                .as_ref()
+                .and_then(|m| m.lock().ok())
+                .and_then(|g| g.clone())
+        }
+    }
+
+    fn write_agy_keyring(&self, raw: &str) -> Res<()> {
+        if self.use_os_keyring {
+            cred_write_utf8(AGY_CRED_TARGET, "antigravity", raw)
+        } else {
+            if let Some(m) = &self.mock_keyring {
+                if let Ok(mut g) = m.lock() {
+                    *g = Some(raw.to_owned());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn vault_revision(&self) -> String {
+        fs::read(self.vault_file())
+            .map(|b| sha256_hex(&b))
+            .unwrap_or_default()
+    }
+
+    fn load_doc(&self) -> Res<VaultDoc> {
+        let path = self.vault_file();
+        if !path.exists() {
+            return Ok(VaultDoc::default());
+        }
+        let blob = fs::read(&path).map_err(|_| "无法读取本地账号库")?;
+        let plain = dpapi_unprotect(&blob)?;
+        serde_json::from_slice(&plain).map_err(|_| "本地账号库格式异常".into())
+    }
+
+    fn save_doc(&self, doc: &VaultDoc) -> Res<String> {
+        let payload = serde_json::to_vec(doc).map_err(|_| "序列化账号库失败")?;
+        let blob = dpapi_protect(&payload, "T3 account vault")?;
+        let path = self.vault_file();
+        atomic_write_bytes(&path, &blob)?;
+        let readback = dpapi_unprotect(&fs::read(&path).map_err(|_| "账号库回读失败")?)?;
+        if readback != payload {
+            return Err("账号库回读校验失败".into());
+        }
+        Ok(self.vault_revision())
+    }
+
+    fn lock_vault(&self) -> Res<fs::File> {
+        fs::create_dir_all(&self.vault_root).map_err(|_| "无法创建账号库目录")?;
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .share_mode(0)
+            .open(self.vault_root.join("vault.lock"))
+            .map_err(|_| "账号库忙，请稍后重试".into())
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn canonical_json(val: &Value) -> String {
+    match val {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = String::from("{");
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push(':');
+                out.push_str(&canonical_json(&map[*k]));
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(arr) => {
+            let mut out = String::from("[");
+            for (i, v) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json(v));
+            }
+            out.push(']');
+            out
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn mask_email(email: &str) -> String {
+    let email = email.trim();
+    let Some((local, domain)) = email.split_once('@') else {
+        let prefix: String = email.chars().take(2).collect();
+        return if email.chars().count() > 2 {
+            format!("{prefix}***")
+        } else {
+            "***".into()
+        };
+    };
+    let local_take = if local.chars().count() > 2 { 2 } else { 1 };
+    let local_masked: String = local.chars().take(local_take).collect();
+    if let Some((host, tld)) = domain.rsplit_once('.') {
+        let host_take = if host.chars().count() > 2 { 2 } else { 1 };
+        let host_masked: String = host.chars().take(host_take).collect();
+        format!("{local_masked}***@{host_masked}***.{tld}")
+    } else {
+        let dom_masked: String = domain.chars().take(2).collect();
+        format!("{local_masked}***@{dom_masked}***")
+    }
+}
+
+fn jwt_email(token: &str) -> String {
+    let Some(payload) = token.split('.').nth(1) else {
+        return String::new();
+    };
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')) else {
+        return String::new();
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return String::new();
+    };
+    for key in ["email", "preferred_username", "sub"] {
+        if let Some(s) = val[key].as_str() {
+            if s.contains('@') {
+                return s.trim().to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+pub struct ParsedCred {
+    pub credential: String,
+    pub fingerprint: String,
+    pub identity: String,
+    pub hint: String,
+    pub suggested_name: String,
+}
+
+pub fn parse_credential(driver: &str, raw_text: &str) -> Res<ParsedCred> {
+    if !matches!(driver, "codex" | "antigravity") {
+        return Err("不支持的账号类型".into());
+    }
+    let trimmed = raw_text.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() || trimmed.len() > 512 * 1024 {
+        return Err("凭据内容为空或大小异常".into());
+    }
+    let parsed: Value = serde_json::from_str(trimmed).map_err(|_| "凭据不是有效的 JSON 格式")?;
+    if !parsed.is_object() {
+        return Err("凭据结构无效".into());
+    }
+    let cred_hash = digest(&canonical_json(&parsed));
+
+    if driver == "codex" {
+        let tokens = parsed.get("tokens").and_then(|v| v.as_object());
+        let has_tokens = tokens.is_some_and(|t| {
+            ["access_token", "refresh_token", "id_token"]
+                .iter()
+                .any(|k| {
+                    t.get(*k)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty())
+                })
+        });
+        let has_key = parsed["OPENAI_API_KEY"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_tokens && !has_key {
+            return Err("Codex auth.json 缺少有效的登录令牌或 API Key".into());
+        }
+        let email = tokens
+            .and_then(|t| t.get("id_token"))
+            .and_then(|v| v.as_str())
+            .map(jwt_email)
+            .unwrap_or_default();
+        let account_id = tokens
+            .and_then(|t| t.get("account_id"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        let (identity, hint) = if !email.is_empty() {
+            (
+                format!("codex:email:{}", email.to_ascii_lowercase()),
+                mask_email(&email),
+            )
+        } else if !account_id.is_empty() {
+            let h = if account_id.len() > 10 {
+                format!(
+                    "ID {}…{}",
+                    &account_id[..6],
+                    &account_id[account_id.len() - 4..]
+                )
+            } else {
+                format!("ID {account_id}")
+            };
+            (format!("codex:acct:{account_id}"), h)
+        } else {
+            (
+                format!("codex:hash:{}", &cred_hash[..16]),
+                if has_key { "API Key" } else { "OAuth" }.into(),
+            )
+        };
+        return Ok(ParsedCred {
+            credential: trimmed.to_owned(),
+            fingerprint: cred_hash,
+            identity,
+            hint,
+            suggested_name: email,
+        });
+    }
+
+    // Antigravity: supports native nested token dict, string token, and simplified {email, refresh_token}
+    let token_val = parsed.get("token");
+    let has_nested_token = token_val.and_then(|v| v.as_object()).is_some_and(|t| {
+        ["access_token", "refresh_token", "id_token"]
+            .iter()
+            .any(|k| {
+                t.get(*k)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+            })
+    });
+    let has_str_token = token_val
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let raw_refresh = parsed["refresh_token"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or("");
+    let raw_access = parsed["access_token"].as_str().map(str::trim).unwrap_or("");
+    let has_alt = !raw_refresh.is_empty() || !raw_access.is_empty();
+    if !(has_nested_token || has_str_token || has_alt) {
+        return Err("AGY antigravity-oauth-token 缺少有效令牌".into());
+    }
+    let email = ["id_token_email", "email"]
+        .iter()
+        .find_map(|k| parsed[*k].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("")
+        .to_owned();
+
+    let (stored_text, final_hash) =
+        if !has_nested_token && !has_str_token && !raw_refresh.is_empty() {
+            let normalized = json!({
+                "token": {
+                    "access_token": if raw_access.is_empty() { "expired" } else { raw_access },
+                    "token_type": "Bearer",
+                    "refresh_token": raw_refresh,
+                    "expiry": "2000-01-01T00:00:00Z",
+                    "expires_in": 3599,
+                },
+                "auth_method": "consumer",
+                "id_token_email": email,
+            });
+            let text = serde_json::to_string(&normalized).map_err(|_| "凭据序列化失败")?;
+            let h = digest(&canonical_json(&normalized));
+            (text, h)
+        } else {
+            (trimmed.to_owned(), cred_hash)
+        };
+
+    let (identity, hint) = if !email.is_empty() {
+        (
+            format!("antigravity:email:{}", email.to_ascii_lowercase()),
+            mask_email(&email),
+        )
+    } else {
+        (
+            format!("antigravity:hash:{}", &final_hash[..16]),
+            "Google OAuth".into(),
+        )
+    };
+    Ok(ParsedCred {
+        credential: stored_text,
+        fingerprint: final_hash,
+        identity,
+        hint,
+        suggested_name: email,
+    })
+}
+
+fn sanitize_slug(driver: &str, name: &str, existing: &HashSet<String>) -> String {
+    let mut base = String::new();
+    let mut prev_sep = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            base.push(ch);
+            prev_sep = false;
+        } else if !prev_sep {
+            base.push('_');
+            prev_sep = true;
+        }
+    }
+    let base = base.trim_matches(['_', '-']);
+    let mut base =
+        if base.is_empty() || !base.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+            if base.is_empty() {
+                format!("{driver}_acct")
+            } else {
+                format!("{driver}_{base}")
+            }
+        } else {
+            base.to_owned()
+        };
+    if matches!(base.as_str(), "codex" | "antigravity") {
+        base.push_str("_1");
+    }
+    base.truncate(56);
+    let mut candidate = base.clone();
+    let mut idx = 2usize;
+    while existing.contains(&candidate) || !valid_instance_id(&candidate) {
+        let prefix = &base[..base.len().min(50)];
+        candidate = format!("{prefix}_{idx}");
+        idx += 1;
+    }
+    candidate
+}
+
+fn codex_has_custom_auth_config(ctx: &VaultContext) -> bool {
+    let Ok(text) = fs::read_to_string(ctx.codex_config_path()) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            k.trim() == "requires_openai_auth"
+                && v.split('#').next().unwrap_or("").trim() == "false"
+        } else {
+            false
+        }
+    })
+}
+
+fn detect_local_cli(ctx: &VaultContext, accounts: &BTreeMap<String, VaultEntry>) -> Value {
+    // Codex
+    let mut codex_present = false;
+    let mut codex_fp = String::new();
+    let mut codex_id = String::new();
+    let mut codex_hint = String::new();
+    let mut codex_matched: Option<String> = None;
+
+    if let Ok(raw) = fs::read_to_string(ctx.codex_auth_path()) {
+        if let Ok(p) = parse_credential("codex", &raw) {
+            codex_present = true;
+            codex_fp = p.fingerprint;
+            codex_id = p.identity;
+            codex_hint = p.hint;
+            for (acc_id, acc) in accounts {
+                if acc.driver == "codex"
+                    && (acc.fingerprint == codex_fp
+                        || (!acc.identity.is_empty() && acc.identity == codex_id))
+                {
+                    codex_matched = Some(acc_id.clone());
+                    break;
+                }
+            }
+        }
+    }
+
+    // Antigravity
+    let kr_parsed = ctx
+        .read_agy_keyring()
+        .and_then(|s| parse_credential("antigravity", &s).ok());
+    let file_parsed = fs::read_to_string(ctx.agy_auth_path())
+        .ok()
+        .and_then(|s| parse_credential("antigravity", &s).ok());
+    let keyring_synced = matches!((&kr_parsed, &file_parsed), (Some(k), Some(f)) if k.fingerprint == f.fingerprint || k.identity == f.identity);
+    let active_agy = kr_parsed.or(file_parsed);
+    let mut agy_present = false;
+    let mut agy_fp = String::new();
+    let mut agy_id = String::new();
+    let mut agy_hint = String::new();
+    let mut agy_matched: Option<String> = None;
+    if let Some(p) = active_agy {
+        agy_present = true;
+        agy_fp = p.fingerprint;
+        agy_id = p.identity;
+        agy_hint = p.hint;
+        for (acc_id, acc) in accounts {
+            if acc.driver == "antigravity"
+                && (acc.fingerprint == agy_fp
+                    || (!acc.identity.is_empty() && acc.identity == agy_id))
+            {
+                agy_matched = Some(acc_id.clone());
+                break;
+            }
+        }
+    }
+
+    json!({
+        "codex": {
+            "present": codex_present,
+            "fingerprint": codex_fp,
+            "identity": codex_id,
+            "hint": codex_hint,
+            "matchedAccountId": codex_matched,
+            "customAuthConfig": codex_has_custom_auth_config(ctx),
+        },
+        "antigravity": {
+            "present": agy_present,
+            "fingerprint": agy_fp,
+            "identity": agy_id,
+            "hint": agy_hint,
+            "matchedAccountId": agy_matched,
+            "keyringSynced": keyring_synced,
+        }
+    })
+}
+
+fn public_state(ctx: &VaultContext, doc: &VaultDoc) -> Value {
+    let local_cli = detect_local_cli(ctx, &doc.accounts);
+    let codex_matched = local_cli["codex"]["matchedAccountId"].as_str();
+    let agy_matched = local_cli["antigravity"]["matchedAccountId"].as_str();
+    let mut items: Vec<&VaultEntry> = doc.accounts.values().collect();
+    items.sort_by(|a, b| {
+        (a.driver != "codex")
+            .cmp(&(b.driver != "codex"))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let pub_items: Vec<Value> = items
+        .into_iter()
+        .map(|acc| {
+            let active = if acc.driver == "codex" {
+                codex_matched == Some(acc.id.as_str())
+            } else {
+                agy_matched == Some(acc.id.as_str())
+            };
+            json!({
+                "id": acc.id,
+                "driver": acc.driver,
+                "name": acc.name,
+                "routeKey": acc.route_key,
+                "t3InstanceId": acc.t3_instance_id,
+                "hint": acc.hint,
+                "identity": acc.identity,
+                "fingerprint": acc.fingerprint,
+                "createdAt": acc.created_at,
+                "updatedAt": acc.updated_at,
+                "localActive": active,
+            })
+        })
+        .collect();
+    json!({
+        "revision": ctx.vault_revision(),
+        "accounts": pub_items,
+        "localCli": local_cli,
+    })
+}
+
+fn check_revision(ctx: &VaultContext, req: &Value) -> Res<()> {
+    if let Some(expected) = req.get("expectedRevision").and_then(|v| v.as_str()) {
+        if expected != ctx.vault_revision() {
+            return Err("账号库已变化，请刷新后重试".into());
+        }
+    }
+    Ok(())
+}
+
+fn action_upsert(ctx: &VaultContext, req: &Value) -> Res<Value> {
+    check_revision(ctx, req)?;
+    let mut doc = ctx.load_doc()?;
+    let driver = req["driver"].as_str().unwrap_or("");
+    if !matches!(driver, "codex" | "antigravity") {
+        return Err("请选择 Codex 或 Antigravity".into());
+    }
+    let name = req["name"].as_str().unwrap_or("").trim();
+    if name.is_empty() || name.chars().count() > 80 {
+        return Err("请填写 1 至 80 字符的账号名称".into());
+    }
+    let route_key = req["routeKey"].as_str().unwrap_or("").trim();
+    if !route_key.is_empty() && allowed_route_port(route_key).is_none() {
+        return Err("无效的静态线路标识".into());
+    }
+    let t3_id = req["t3InstanceId"].as_str().unwrap_or("").trim();
+    if !t3_id.is_empty() && !valid_instance_id(t3_id) {
+        return Err("无效的 T3 实例 ID".into());
+    }
+    let req_id = req["id"].as_str().unwrap_or("").trim();
+    let acc_id = if !req_id.is_empty() {
+        if !valid_instance_id(req_id) {
+            return Err("账号 ID 仅支持字母开头及字母、数字、横线或下划线".into());
+        }
+        req_id.to_owned()
+    } else {
+        let keys: HashSet<String> = doc.accounts.keys().cloned().collect();
+        sanitize_slug(driver, name, &keys)
+    };
+
+    let existing = doc.accounts.get(&acc_id).cloned();
+    let now = now_secs();
+    let (credential, fingerprint, identity, hint) = if req["keepCredential"].as_bool() == Some(true)
+    {
+        let Some(ref prev) = existing else {
+            return Err("账号不存在，请刷新".into());
+        };
+        if prev.driver != driver {
+            return Err("不支持更改已有账号的类型".into());
+        }
+        (
+            prev.credential.clone(),
+            prev.fingerprint.clone(),
+            prev.identity.clone(),
+            prev.hint.clone(),
+        )
+    } else {
+        let p = parse_credential(driver, req["credential"].as_str().unwrap_or(""))?;
+        (p.credential, p.fingerprint, p.identity, p.hint)
+    };
+
+    if !t3_id.is_empty() {
+        for (oid, other) in doc.accounts.iter_mut() {
+            if oid != &acc_id && other.t3_instance_id == t3_id {
+                other.t3_instance_id.clear();
+            }
+        }
+    }
+
+    doc.accounts.insert(
+        acc_id.clone(),
+        VaultEntry {
+            id: acc_id.clone(),
+            driver: driver.to_owned(),
+            name: name.to_owned(),
+            route_key: route_key.to_owned(),
+            t3_instance_id: t3_id.to_owned(),
+            credential,
+            fingerprint,
+            identity,
+            hint,
+            created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
+            updated_at: now,
+        },
+    );
+    ctx.save_doc(&doc)?;
+    let mut state = public_state(ctx, &doc);
+    state["accountId"] = json!(acc_id);
+    Ok(state)
+}
+
+fn action_import_credential_text(ctx: &VaultContext, req: &Value) -> Res<Value> {
+    let driver = req["driver"].as_str().unwrap_or("");
+    if !matches!(driver, "codex" | "antigravity") {
+        return Err("请选择 Codex 或 Antigravity".into());
+    }
+    let content = req["content"]
+        .as_str()
+        .unwrap_or("")
+        .trim_start_matches('\u{feff}')
+        .trim();
+    if content.is_empty() {
+        return Err("凭据文件内容为空".into());
+    }
+    let parsed_top: Value =
+        serde_json::from_str(content).map_err(|_| "凭据文件不是有效的 JSON 格式")?;
+    let route_key = req["routeKey"].as_str().unwrap_or("").trim();
+    if !route_key.is_empty() && allowed_route_port(route_key).is_none() {
+        return Err("无效的静态线路标识".into());
+    }
+    let custom_name = req["name"].as_str().unwrap_or("").trim();
+
+    let items: Vec<Value> = match parsed_top {
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return Err("凭据数组为空".into());
+            }
+            arr
+        }
+        Value::Object(_) => vec![parsed_top],
+        _ => return Err("不支持的凭据 JSON 结构".into()),
+    };
+
+    let mut doc = ctx.load_doc()?;
+    let mut imported_ids = Vec::new();
+    let now = now_secs();
+
+    for (idx, entry) in items.iter().enumerate() {
+        if !entry.is_object() {
+            return Err("凭据列表中包含无效条目".into());
+        }
+        let raw_entry = serde_json::to_string(entry).map_err(|_| "凭据条目无效")?;
+        let cred_info = parse_credential(driver, &raw_entry)?;
+
+        let existing_id = doc
+            .accounts
+            .iter()
+            .find(|(_, acc)| {
+                acc.driver == driver
+                    && (acc.identity == cred_info.identity
+                        || acc.fingerprint == cred_info.fingerprint)
+            })
+            .map(|(k, _)| k.clone());
+
+        let suggested = entry["name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_else(|| cred_info.suggested_name.clone());
+
+        let raw_name = if items.len() == 1 && !custom_name.is_empty() {
+            custom_name.to_owned()
+        } else if !custom_name.is_empty() && items.len() > 1 {
+            if !suggested.is_empty() {
+                suggested.clone()
+            } else {
+                format!("{custom_name} #{}", idx + 1)
+            }
+        } else if !suggested.is_empty() {
+            suggested.clone()
+        } else {
+            format!(
+                "{} ({})",
+                if driver == "codex" { "Codex" } else { "AGY" },
+                cred_info.hint
+            )
+        };
+        let name: String = raw_name.chars().take(80).collect();
+
+        let acc_id = if let Some(eid) = existing_id {
+            if let Some(prev) = doc.accounts.get_mut(&eid) {
+                if items.len() == 1 && !custom_name.is_empty() {
+                    prev.name = name;
+                }
+                if !route_key.is_empty() {
+                    prev.route_key = route_key.to_owned();
+                }
+                prev.credential = cred_info.credential;
+                prev.fingerprint = cred_info.fingerprint;
+                prev.identity = cred_info.identity;
+                prev.hint = cred_info.hint;
+                prev.updated_at = now;
+            }
+            eid
+        } else {
+            let seed = if let Some((local, _)) = suggested.split_once('@') {
+                local.to_owned()
+            } else {
+                name.clone()
+            };
+            let existing_keys: HashSet<String> = doc.accounts.keys().cloned().collect();
+            let id = sanitize_slug(driver, &format!("{driver}_{seed}"), &existing_keys);
+            doc.accounts.insert(
+                id.clone(),
+                VaultEntry {
+                    id: id.clone(),
+                    driver: driver.to_owned(),
+                    name,
+                    route_key: route_key.to_owned(),
+                    t3_instance_id: String::new(),
+                    credential: cred_info.credential,
+                    fingerprint: cred_info.fingerprint,
+                    identity: cred_info.identity,
+                    hint: cred_info.hint,
+                    created_at: now,
+                    updated_at: now,
+                },
+            );
+            id
+        };
+        imported_ids.push(acc_id);
+    }
+
+    ctx.save_doc(&doc)?;
+    let mut state = public_state(ctx, &doc);
+    state["importedIds"] = json!(imported_ids);
+    Ok(state)
+}
+
+fn action_set_t3_link(ctx: &VaultContext, req: &Value) -> Res<Value> {
+    check_revision(ctx, req)?;
+    let mut doc = ctx.load_doc()?;
+    let acc_id = req["id"].as_str().unwrap_or("").trim();
+    let t3_id = req["t3InstanceId"].as_str().unwrap_or("").trim();
+    if !doc.accounts.contains_key(acc_id) {
+        return Err("账号不存在，请刷新".into());
+    }
+    if !t3_id.is_empty() && !valid_instance_id(t3_id) {
+        return Err("无效的 T3 实例 ID".into());
+    }
+    if !t3_id.is_empty() {
+        for (oid, other) in doc.accounts.iter_mut() {
+            if oid != acc_id && other.t3_instance_id == t3_id {
+                other.t3_instance_id.clear();
+            }
+        }
+    }
+    if let Some(acc) = doc.accounts.get_mut(acc_id) {
+        acc.t3_instance_id = t3_id.to_owned();
+        if let Some(rk) = req.get("routeKey").and_then(|v| v.as_str()) {
+            let rk = rk.trim();
+            if !rk.is_empty() && allowed_route_port(rk).is_none() {
+                return Err("无效的静态线路标识".into());
+            }
+            acc.route_key = rk.to_owned();
+        }
+        acc.updated_at = now_secs();
+    }
+    ctx.save_doc(&doc)?;
+    Ok(public_state(ctx, &doc))
+}
+
+fn action_delete(ctx: &VaultContext, req: &Value) -> Res<Value> {
+    check_revision(ctx, req)?;
+    let mut doc = ctx.load_doc()?;
+    let acc_id = req["id"].as_str().unwrap_or("").trim();
+    if doc.accounts.remove(acc_id).is_none() {
+        return Err("账号不存在，请刷新".into());
+    }
+    ctx.save_doc(&doc)?;
+    Ok(public_state(ctx, &doc))
+}
+
+fn action_get_credential(ctx: &VaultContext, req: &Value) -> Res<Value> {
+    let doc = ctx.load_doc()?;
+    let acc_id = req["id"].as_str().unwrap_or("").trim();
+    let acc = doc.accounts.get(acc_id).ok_or("账号不存在，请刷新")?;
+    Ok(json!({
+        "id": acc.id,
+        "driver": acc.driver,
+        "name": acc.name,
+        "routeKey": acc.route_key,
+        "t3InstanceId": acc.t3_instance_id,
+        "credential": acc.credential,
+        "hint": acc.hint,
+        "revision": ctx.vault_revision(),
+    }))
+}
+
+fn action_capture_local(ctx: &VaultContext, req: &Value) -> Res<Value> {
+    let driver = req["driver"].as_str().unwrap_or("");
+    if !matches!(driver, "codex" | "antigravity") {
+        return Err("不支持的账号类型".into());
+    }
+    let raw = if driver == "codex" {
+        fs::read_to_string(ctx.codex_auth_path())
+            .map_err(|_| "本机 ~/.codex/auth.json 不存在，请先登录 Codex CLI")?
+    } else if let Some(kr) = ctx.read_agy_keyring() {
+        kr
+    } else {
+        fs::read_to_string(ctx.agy_auth_path())
+            .map_err(|_| "未找到本机 AGY CLI 登录凭据，请先登录 AGY")?
+    };
+    let parsed = parse_credential(driver, &raw)?;
+    let doc = ctx.load_doc()?;
+    let existing = doc
+        .accounts
+        .values()
+        .find(|a| {
+            a.driver == driver
+                && (a.identity == parsed.identity || a.fingerprint == parsed.fingerprint)
+        })
+        .cloned();
+    let name = req["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| existing.as_ref().map(|e| e.name.clone()))
+        .unwrap_or_else(|| {
+            format!(
+                "{} 本机 ({})",
+                if driver == "codex" { "Codex" } else { "AGY" },
+                parsed.hint
+            )
+        });
+    let rk = req["routeKey"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| existing.as_ref().map(|e| e.route_key.clone()))
+        .unwrap_or_default();
+    action_upsert(
+        ctx,
+        &json!({
+            "id": existing.as_ref().map(|e| e.id.as_str()).unwrap_or(""),
+            "driver": driver,
+            "name": name.chars().take(80).collect::<String>(),
+            "routeKey": rk,
+            "t3InstanceId": existing.as_ref().map(|e| e.t3_instance_id.as_str()).unwrap_or(""),
+            "credential": raw,
+        }),
+    )
+}
+
+fn backup_local_cli(ctx: &VaultContext, driver: &str, raw: &str) -> Res<bool> {
+    if raw.trim().is_empty() {
+        return Ok(false);
+    }
+    let dir = ctx.backup_dir();
+    fs::create_dir_all(&dir).map_err(|_| "无法创建备份目录")?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let target = dir.join(format!("{driver}-{stamp}.dpapi"));
+    let blob = dpapi_protect(raw.as_bytes(), &format!("T3 CLI backup {driver}"))?;
+    atomic_write_bytes(&target, &blob)?;
+
+    let prefix = format!("{driver}-");
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".dpapi"))
+        })
+        .collect();
+    files.sort();
+    if files.len() > 10 {
+        for old in &files[..files.len() - 10] {
+            let _ = fs::remove_file(old);
+        }
+    }
+    Ok(true)
+}
+
+fn action_switch_cli(ctx: &VaultContext, req: &Value) -> Res<Value> {
+    let doc = ctx.load_doc()?;
+    let acc_id = req["id"].as_str().unwrap_or("").trim();
+    let acc = doc.accounts.get(acc_id).ok_or("账号不存在，请刷新")?;
+    let parsed = parse_credential(&acc.driver, &acc.credential)?;
+    let mut backup_saved = false;
+    let mut notice = String::new();
+
+    if acc.driver == "codex" {
+        let target = ctx.codex_auth_path();
+        if let Ok(old) = fs::read_to_string(&target) {
+            if let Ok(old_p) = parse_credential("codex", &old) {
+                if old_p.fingerprint != parsed.fingerprint {
+                    backup_saved = backup_local_cli(ctx, "codex", &old)?;
+                }
+            }
+        }
+        let mut bytes = acc.credential.as_bytes().to_vec();
+        if !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        atomic_write_bytes(&target, &bytes)?;
+        if codex_has_custom_auth_config(ctx) {
+            notice = "已写入 ~/.codex/auth.json。注意：~/.codex/config.toml 中设置了 requires_openai_auth = false，请确认当前 provider 是否使用官方 OAuth 登录。".into();
+        }
+    } else {
+        let target = ctx.agy_auth_path();
+        let old_any = ctx
+            .read_agy_keyring()
+            .or_else(|| fs::read_to_string(&target).ok());
+        if let Some(old) = old_any {
+            if let Ok(old_p) = parse_credential("antigravity", &old) {
+                if old_p.fingerprint != parsed.fingerprint {
+                    backup_saved = backup_local_cli(ctx, "antigravity", &old)?;
+                }
+            }
+        }
+        atomic_write_bytes(&target, acc.credential.as_bytes())?;
+        ctx.write_agy_keyring(&acc.credential)?;
+    }
+
+    let mut state = public_state(ctx, &doc);
+    state["backupSaved"] = json!(backup_saved);
+    state["notice"] = json!(notice);
+    Ok(state)
+}
+
+fn derive_pack_key(passphrase: &str, salt: &[u8], n: u32, r: u32, p: u32) -> Res<[u8; 32]> {
+    if !n.is_power_of_two()
+        || !(16384..=131072).contains(&n)
+        || !(4..=16).contains(&r)
+        || !(1..=4).contains(&p)
+    {
+        return Err("迁移包加密参数异常".into());
+    }
+    let log_n = n.trailing_zeros() as u8;
+    let params = ScryptParams::new(log_n, r, p, 32).map_err(|_| "密钥派生参数无效")?;
+    let mut key = [0u8; 32];
+    scrypt(passphrase.as_bytes(), salt, &params, &mut key).map_err(|_| "密钥派生失败")?;
+    Ok(key)
+}
+
+pub fn encrypt_pack(payload: &Value, passphrase: &str) -> Res<Vec<u8>> {
+    if passphrase.chars().count() < 6 {
+        return Err("请设置至少 6 位迁移口令".into());
+    }
+    let mut salt = [0u8; 16];
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut salt);
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let key = derive_pack_key(passphrase, &salt, SCRYPT_N, SCRYPT_R, SCRYPT_P)?;
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "初始化加密器失败")?;
+    let aad = format!("{PACK_FORMAT}:{PACK_VERSION}");
+    let plaintext = serde_json::to_vec(payload).map_err(|_| "序列化迁移数据失败")?;
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &plaintext,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| "加密迁移包失败")?;
+    let envelope = json!({
+        "format": PACK_FORMAT,
+        "version": PACK_VERSION,
+        "kdf": {
+            "name": "scrypt",
+            "n": SCRYPT_N,
+            "r": SCRYPT_R,
+            "p": SCRYPT_P,
+            "salt": B64.encode(salt),
+        },
+        "cipher": "aes-256-gcm",
+        "nonce": B64.encode(nonce_bytes),
+        "ciphertext": B64.encode(ciphertext),
+    });
+    let mut out = serde_json::to_vec_pretty(&envelope).map_err(|_| "封装迁移包失败")?;
+    out.push(b'\n');
+    let _ = SCRYPT_LOG_N;
+    Ok(out)
+}
+
+pub fn decrypt_pack(raw_bytes: &[u8], passphrase: &str) -> Res<Value> {
+    if passphrase.is_empty() {
+        return Err("请输入迁移口令".into());
+    }
+    let trimmed = raw_bytes
+        .strip_prefix(&[239, 187, 191])
+        .unwrap_or(raw_bytes);
+    let envelope: Value = serde_json::from_slice(trimmed).map_err(|_| "无法识别的迁移包文件")?;
+    if envelope["format"] != PACK_FORMAT
+        || envelope["version"] != PACK_VERSION
+        || envelope["cipher"] != "aes-256-gcm"
+    {
+        return Err("迁移包格式或版本不受支持".into());
+    }
+    let kdf = &envelope["kdf"];
+    if kdf["name"] != "scrypt" {
+        return Err("不支持的密钥派生方式".into());
+    }
+    let n = kdf["n"].as_u64().unwrap_or(0) as u32;
+    let r = kdf["r"].as_u64().unwrap_or(0) as u32;
+    let p = kdf["p"].as_u64().unwrap_or(0) as u32;
+    let salt = B64
+        .decode(kdf["salt"].as_str().unwrap_or(""))
+        .map_err(|_| "迁移包内容损坏")?;
+    let nonce_bytes = B64
+        .decode(envelope["nonce"].as_str().unwrap_or(""))
+        .map_err(|_| "迁移包内容损坏")?;
+    let ciphertext = B64
+        .decode(envelope["ciphertext"].as_str().unwrap_or(""))
+        .map_err(|_| "迁移包内容损坏")?;
+    if nonce_bytes.len() != 12 {
+        return Err("迁移包内容损坏".into());
+    }
+    let key = derive_pack_key(passphrase, &salt, n, r, p)?;
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "初始化解密器失败")?;
+    let aad = format!("{PACK_FORMAT}:{PACK_VERSION}");
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &ciphertext,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| "口令错误或迁移包已被篡改")?;
+    let payload: Value = serde_json::from_slice(&plaintext).map_err(|_| "迁移包数据结构无效")?;
+    if !payload["accounts"].is_array() {
+        return Err("迁移包数据结构无效".into());
+    }
+    Ok(payload)
+}
+
+fn action_export_bundle(ctx: &VaultContext, req: &Value) -> Res<Value> {
+    let doc = ctx.load_doc()?;
+    let ids: Vec<&str> = req["accountIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .collect();
+    if ids.is_empty() {
+        return Err("请至少选择一个要导出的账号".into());
+    }
+    let mut selected = Vec::new();
+    let mut linked_keys = HashSet::new();
+    for id in ids {
+        let acc = doc.accounts.get(id).ok_or("所选账号已变化，请刷新后重试")?;
+        if !acc.route_key.is_empty() {
+            linked_keys.insert(acc.route_key.clone());
+        }
+        selected.push(json!({
+            "id": acc.id,
+            "driver": acc.driver,
+            "name": acc.name,
+            "routeKey": acc.route_key,
+            "t3InstanceId": acc.t3_instance_id,
+            "credential": acc.credential,
+            "createdAt": acc.created_at,
+            "updatedAt": acc.updated_at,
+        }));
+    }
+
+    let include_routes = req["includeRoutes"].as_bool().unwrap_or(false);
+    let route_scope = req["routeScope"].as_str().unwrap_or("linked");
+    let mut exported_routes = Vec::new();
+    if include_routes {
+        let routes = load_routes_map_in(&ctx.route_root).unwrap_or_default();
+        for key in ordered_route_keys() {
+            let Some(raw) = routes.get(&key) else {
+                continue;
+            };
+            if route_scope == "linked" && !linked_keys.contains(&key) {
+                continue;
+            }
+            let Ok(parsed) = parse_route_entry(raw) else {
+                continue;
+            };
+            let Some(local_port) = allowed_route_port(&key) else {
+                continue;
+            };
+            exported_routes.push(json!({
+                "key": key,
+                "localPort": local_port,
+                "host": parsed.host,
+                "port": parsed.port,
+                "username": parsed.username,
+                "password": parsed.password,
+            }));
+        }
+    }
+
+    let out_raw = req["outputPath"].as_str().unwrap_or("").trim();
+    if out_raw.is_empty() {
+        return Err("请选择导出文件路径".into());
+    }
+    let out_path = PathBuf::from(out_raw);
+    if !out_path.is_absolute() {
+        return Err("导出路径必须为绝对路径".into());
+    }
+
+    let payload = json!({
+        "exportedAt": now_secs(),
+        "accounts": selected,
+        "routes": exported_routes,
+    });
+    let blob = encrypt_pack(&payload, req["passphrase"].as_str().unwrap_or(""))?;
+    atomic_write_bytes(&out_path, &blob)?;
+    Ok(json!({
+        "path": out_path.to_string_lossy(),
+        "accountCount": selected.len(),
+        "routeCount": exported_routes.len(),
+    }))
+}
+
+fn plan_route_merge(
+    existing_routes: &BTreeMap<String, String>,
+    incoming: &[Value],
+) -> (Vec<Value>, HashMap<String, String>) {
+    let mut existing_by_upstream: HashMap<(String, u16), String> = HashMap::new();
+    for (k, raw) in existing_routes {
+        if let Ok(p) = parse_route_entry(raw) {
+            existing_by_upstream.insert((p.host, p.port), k.clone());
+        }
+    }
+    let mut used_keys: HashSet<String> = existing_routes.keys().cloned().collect();
+    let mut preview = Vec::new();
+    let mut key_map = HashMap::new();
+
+    for item in incoming {
+        let old_key = item["key"].as_str().unwrap_or("").to_owned();
+        let host = item["host"].as_str().unwrap_or("").to_owned();
+        let port = item["port"].as_u64().unwrap_or(0) as u16;
+        let (mapped, conflict) = if let Some(ek) = existing_by_upstream.get(&(host.clone(), port)) {
+            (ek.clone(), "same_upstream")
+        } else if allowed_route_port(&old_key).is_some() && !used_keys.contains(&old_key) {
+            used_keys.insert(old_key.clone());
+            (old_key.clone(), "none")
+        } else {
+            let free = ordered_route_keys()
+                .into_iter()
+                .find(|k| !used_keys.contains(k))
+                .unwrap_or_default();
+            if !free.is_empty() {
+                used_keys.insert(free.clone());
+            }
+            (free, "port_taken")
+        };
+        if !old_key.is_empty() && !mapped.is_empty() {
+            key_map.insert(old_key.clone(), mapped.clone());
+        }
+        preview.push(json!({
+            "key": old_key,
+            "mappedKey": mapped,
+            "localPort": allowed_route_port(&mapped).unwrap_or(0),
+            "host": host,
+            "port": port,
+            "conflict": conflict,
+        }));
+    }
+    (preview, key_map)
+}
+
+fn action_inspect_bundle(ctx: &VaultContext, req: &Value) -> Res<Value> {
+    let in_raw = req["inputPath"].as_str().unwrap_or("").trim();
+    if in_raw.is_empty() {
+        return Err("请选择迁移包文件".into());
+    }
+    let bytes = fs::read(in_raw).map_err(|_| "找不到指定的迁移包文件")?;
+    let payload = decrypt_pack(&bytes, req["passphrase"].as_str().unwrap_or(""))?;
+    let doc = ctx.load_doc()?;
+    let existing_routes = load_routes_map_in(&ctx.route_root).unwrap_or_default();
+    let incoming_routes = payload["routes"].as_array().cloned().unwrap_or_default();
+    let (route_preview, _) = plan_route_merge(&existing_routes, &incoming_routes);
+
+    let mut acc_preview = Vec::new();
+    for item in payload["accounts"].as_array().into_iter().flatten() {
+        let driver = item["driver"].as_str().unwrap_or("");
+        let parsed = parse_credential(driver, item["credential"].as_str().unwrap_or(""))?;
+        let acc_id = item["id"].as_str().unwrap_or("").trim();
+        let mut conflict = "none";
+        let mut existing_id = String::new();
+        let mut existing_name = String::new();
+        if let Some(eacc) = doc.accounts.get(acc_id) {
+            conflict = "id";
+            existing_id = acc_id.to_owned();
+            existing_name = eacc.name.clone();
+        } else if let Some((eid, eacc)) = doc.accounts.iter().find(|(_, e)| {
+            e.driver == driver
+                && (e.identity == parsed.identity || e.fingerprint == parsed.fingerprint)
+        }) {
+            conflict = "identity";
+            existing_id = eid.clone();
+            existing_name = eacc.name.clone();
+        }
+        acc_preview.push(json!({
+            "id": acc_id,
+            "driver": driver,
+            "name": item["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(acc_id),
+            "routeKey": item["routeKey"].as_str().unwrap_or("").trim(),
+            "hint": parsed.hint,
+            "conflict": conflict,
+            "existingId": existing_id,
+            "existingName": existing_name,
+        }));
+    }
+    Ok(json!({
+        "exportedAt": payload["exportedAt"].as_u64().unwrap_or(0),
+        "accounts": acc_preview,
+        "routes": route_preview,
+    }))
+}
+
+fn action_import_bundle(ctx: &VaultContext, req: &Value) -> Res<Value> {
+    let in_raw = req["inputPath"].as_str().unwrap_or("").trim();
+    if in_raw.is_empty() {
+        return Err("请选择迁移包文件".into());
+    }
+    let bytes = fs::read(in_raw).map_err(|_| "找不到指定的迁移包文件")?;
+    let conflict_mode = req["conflictMode"].as_str().unwrap_or("skip");
+    if !matches!(conflict_mode, "skip" | "overwrite" | "copy") {
+        return Err("无效的冲突处理策略".into());
+    }
+    let import_routes = req["importRoutes"].as_bool().unwrap_or(false);
+    let selected_ids: Option<HashSet<String>> = req.get("selectedIds").and_then(|v| {
+        v.as_array().map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect()
+        })
+    });
+
+    let payload = decrypt_pack(&bytes, req["passphrase"].as_str().unwrap_or(""))?;
+    let mut doc = ctx.load_doc()?;
+
+    let mut imported_routes = 0usize;
+    let mut remapped_routes: Map<String, Value> = Map::new();
+    let mut key_map_final: HashMap<String, String> = HashMap::new();
+
+    let incoming_routes = payload["routes"].as_array().cloned().unwrap_or_default();
+    if import_routes && !incoming_routes.is_empty() {
+        fs::create_dir_all(&ctx.route_root).map_err(|_| "无法创建线路目录")?;
+        let _route_lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .share_mode(0)
+            .open(ctx.route_root.join("manager.lock"))
+            .map_err(|_| "线路组件忙，请稍后重试")?;
+        let existing_routes = load_routes_map_in(&ctx.route_root).unwrap_or_default();
+        let (route_preview, key_map) = plan_route_merge(&existing_routes, &incoming_routes);
+        let mut updated_routes = existing_routes.clone();
+        for (item, plan) in incoming_routes.iter().zip(route_preview.iter()) {
+            let target_key = plan["mappedKey"].as_str().unwrap_or("");
+            if target_key.is_empty() {
+                continue;
+            }
+            let host = item["host"].as_str().unwrap_or("");
+            let Ok(ip) = host.parse::<Ipv4Addr>() else {
+                continue;
+            };
+            if !is_global_ipv4(ip) {
+                continue;
+            }
+            let port = item["port"].as_u64().unwrap_or(0);
+            let username = item["username"].as_str().unwrap_or("");
+            let password = item["password"].as_str().unwrap_or("");
+            if !(1..=65535).contains(&port)
+                || username.is_empty()
+                || password.is_empty()
+                || username.contains(':')
+            {
+                continue;
+            }
+            let old_key = plan["key"].as_str().unwrap_or("").to_owned();
+            if plan["conflict"] == "same_upstream" && conflict_mode != "overwrite" {
+                remapped_routes.insert(old_key.clone(), json!(target_key));
+                key_map_final.insert(old_key, target_key.to_owned());
+                continue;
+            }
+            updated_routes.insert(
+                target_key.to_owned(),
+                format!("{ip}:{port}:{username}:{password}"),
+            );
+            remapped_routes.insert(old_key.clone(), json!(target_key));
+            key_map_final.insert(old_key, target_key.to_owned());
+            imported_routes += 1;
+        }
+        if updated_routes != existing_routes {
+            let _ = stop_bridge_in(&ctx.route_root);
+            save_routes_map_in(&ctx.route_root, &updated_routes)?;
+        }
+        for (k, v) in key_map {
+            key_map_final.entry(k).or_insert(v);
+        }
+    }
+
+    let mut imported_accounts = Vec::new();
+    let mut skipped_accounts = Vec::new();
+    let now = now_secs();
+
+    for item in payload["accounts"].as_array().into_iter().flatten() {
+        let raw_id = item["id"].as_str().unwrap_or("").trim();
+        if let Some(ref sel) = selected_ids {
+            if !sel.contains(raw_id) {
+                continue;
+            }
+        }
+        let driver = item["driver"].as_str().unwrap_or("");
+        let parsed = parse_credential(driver, item["credential"].as_str().unwrap_or(""))?;
+        let mut name = item["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if raw_id.is_empty() { driver } else { raw_id })
+            .to_owned();
+        let old_rk = item["routeKey"].as_str().unwrap_or("").trim();
+        let rk = key_map_final.get(old_rk).cloned().unwrap_or_else(|| {
+            if allowed_route_port(old_rk).is_some() {
+                old_rk.to_owned()
+            } else {
+                String::new()
+            }
+        });
+
+        let existing_match = if doc.accounts.contains_key(raw_id) {
+            Some(raw_id.to_owned())
+        } else {
+            doc.accounts
+                .iter()
+                .find(|(_, e)| {
+                    e.driver == driver
+                        && (e.identity == parsed.identity || e.fingerprint == parsed.fingerprint)
+                })
+                .map(|(eid, _)| eid.clone())
+        };
+
+        let (target_id, t3_id) = if let Some(eid) = existing_match {
+            match conflict_mode {
+                "skip" => {
+                    skipped_accounts.push(if raw_id.is_empty() {
+                        name.clone()
+                    } else {
+                        raw_id.to_owned()
+                    });
+                    continue;
+                }
+                "overwrite" => {
+                    let prev_t3 = doc.accounts[&eid].t3_instance_id.clone();
+                    (eid, prev_t3)
+                }
+                _ => {
+                    let keys: HashSet<String> = doc.accounts.keys().cloned().collect();
+                    let new_id = sanitize_slug(
+                        driver,
+                        if raw_id.is_empty() { &name } else { raw_id },
+                        &keys,
+                    );
+                    if name == doc.accounts[&eid].name {
+                        name = format!("{name} (导入)");
+                    }
+                    (new_id, String::new())
+                }
+            }
+        } else {
+            let new_id = if !raw_id.is_empty()
+                && valid_instance_id(raw_id)
+                && !doc.accounts.contains_key(raw_id)
+            {
+                raw_id.to_owned()
+            } else {
+                let keys: HashSet<String> = doc.accounts.keys().cloned().collect();
+                sanitize_slug(driver, &name, &keys)
+            };
+            (new_id, String::new())
+        };
+
+        let created = doc
+            .accounts
+            .get(&target_id)
+            .map(|a| a.created_at)
+            .unwrap_or(now);
+        doc.accounts.insert(
+            target_id.clone(),
+            VaultEntry {
+                id: target_id.clone(),
+                driver: driver.to_owned(),
+                name: name.chars().take(80).collect(),
+                route_key: rk,
+                t3_instance_id: t3_id,
+                credential: parsed.credential,
+                fingerprint: parsed.fingerprint,
+                identity: parsed.identity,
+                hint: parsed.hint,
+                created_at: created,
+                updated_at: now,
+            },
+        );
+        imported_accounts.push(target_id);
+    }
+
+    if !imported_accounts.is_empty() {
+        ctx.save_doc(&doc)?;
+    }
+
+    Ok(json!({
+        "importedAccounts": imported_accounts,
+        "skippedAccounts": skipped_accounts,
+        "importedRoutes": imported_routes,
+        "remappedRoutes": Value::Object(remapped_routes),
+        "vault": public_state(ctx, &doc),
+    }))
+}
+
+pub fn manage_with(ctx: &VaultContext, req: &Value) -> Res<Value> {
+    let action = req["action"].as_str().unwrap_or("");
+    if action == "pick_file" {
+        let save = req["mode"].as_str() == Some("save");
+        let default_name = req["defaultName"].as_str().unwrap_or("");
+        let filter = req["filter"]
+            .as_str()
+            .unwrap_or("T3 账号迁移包 (*.t3pack)\0*.t3pack\0所有文件 (*.*)\0*.*\0");
+        let path = pick_file_dialog(save, default_name, filter)?;
+        return Ok(json!({"path": path}));
+    }
+    let _lock = ctx.lock_vault()?;
+    match action {
+        "list" => Ok(public_state(ctx, &ctx.load_doc()?)),
+        "upsert" => action_upsert(ctx, req),
+        "import_credential_text" => action_import_credential_text(ctx, req),
+        "set_t3_link" => action_set_t3_link(ctx, req),
+        "delete" => action_delete(ctx, req),
+        "get_credential" => action_get_credential(ctx, req),
+        "capture_local" => action_capture_local(ctx, req),
+        "switch_cli" => action_switch_cli(ctx, req),
+        "export_bundle" => action_export_bundle(ctx, req),
+        "inspect_bundle" => action_inspect_bundle(ctx, req),
+        "import_bundle" => action_import_bundle(ctx, req),
+        _ => Err("不支持的账号库操作".into()),
+    }
+}
+
+pub fn run(req: Value) -> Res<Value> {
+    let ctx = VaultContext::live()?;
+    manage_with(&ctx, &req)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_ctx(dir: &Path) -> VaultContext {
+        VaultContext {
+            vault_root: dir.join("accounts"),
+            route_root: dir.join("routes"),
+            user_home: dir.join("user"),
+            use_os_keyring: false,
+            mock_keyring: Some(std::sync::Mutex::new(None)),
+        }
+    }
+
+    fn sample_codex(email: &str, tok: &str) -> String {
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+        let body = URL_SAFE_NO_PAD.encode(format!(r#"{{"email":"{email}"}}"#));
+        json!({
+            "OPENAI_API_KEY": null,
+            "tokens": {
+                "id_token": format!("{header}.{body}.sig"),
+                "access_token": tok,
+                "refresh_token": format!("ref-{tok}"),
+                "account_id": "acct_demo"
+            }
+        })
+        .to_string()
+    }
+
+    fn sample_agy(email: &str, tok: &str) -> String {
+        json!({
+            "token": {
+                "access_token": tok,
+                "token_type": "Bearer",
+                "refresh_token": format!("ref-{tok}"),
+                "expiry": "2026-12-14T15:00:00Z",
+                "expires_in": 3599
+            },
+            "auth_method": "consumer",
+            "id_token_email": email
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn vault_upsert_switch_cli_agy_array_and_t3pack_roundtrip() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(d.path());
+
+        // Seed routes (global IPs)
+        let mut rmap = BTreeMap::new();
+        rmap.insert("antigravity".into(), "8.8.4.4:443:u1:p1".into());
+        rmap.insert("codex".into(), "1.1.1.1:443:u2:p2".into());
+        save_routes_map_in(&ctx.route_root, &rmap).unwrap();
+
+        // Import Codex + AGY refresh_token array
+        let s1 = manage_with(
+            &ctx,
+            &json!({
+                "action": "upsert",
+                "id": "codex_work",
+                "driver": "codex",
+                "name": "Work Codex",
+                "routeKey": "codex",
+                "credential": sample_codex("alice@example.com", "secret-codex")
+            }),
+        )
+        .unwrap();
+        assert!(!s1.to_string().contains("secret-codex"));
+        assert!(s1["accounts"][0]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("al***@ex***.com"));
+
+        let s2 = manage_with(
+            &ctx,
+            &json!({
+                "action": "import_credential_text",
+                "driver": "antigravity",
+                "name": "",
+                "routeKey": "antigravity",
+                "content": json!([{"email": "bob@gmail.com", "refresh_token": "1//0secret-ref"}]).to_string()
+            }),
+        )
+        .unwrap();
+        let agy_id = s2["importedIds"][0].as_str().unwrap().to_owned();
+        let cred = manage_with(&ctx, &json!({"action": "get_credential", "id": agy_id})).unwrap();
+        let cred_val: Value = serde_json::from_str(cred["credential"].as_str().unwrap()).unwrap();
+        assert_eq!(cred_val["auth_method"], "consumer");
+        assert_eq!(cred_val["token"]["refresh_token"], "1//0secret-ref");
+
+        // Switch local CLI for both Codex & AGY (with backup + keyring sync)
+        fs::create_dir_all(ctx.user_home.join(".codex")).unwrap();
+        fs::write(
+            ctx.codex_auth_path(),
+            sample_codex("old@example.com", "old-tok"),
+        )
+        .unwrap();
+        fs::write(ctx.codex_config_path(), "requires_openai_auth = false\n").unwrap();
+        let sw_c = manage_with(&ctx, &json!({"action": "switch_cli", "id": "codex_work"})).unwrap();
+        assert_eq!(sw_c["backupSaved"], true);
+        assert!(sw_c["notice"]
+            .as_str()
+            .unwrap()
+            .contains("requires_openai_auth"));
+        assert_eq!(sw_c["localCli"]["codex"]["matchedAccountId"], "codex_work");
+
+        let sw_a = manage_with(&ctx, &json!({"action": "switch_cli", "id": agy_id})).unwrap();
+        assert_eq!(sw_a["localCli"]["antigravity"]["matchedAccountId"], agy_id);
+        assert_eq!(sw_a["localCli"]["antigravity"]["keyringSynced"], true);
+
+        // Export .t3pack with routes
+        let pack_path = d.path().join("bundle.t3pack");
+        let exp = manage_with(
+            &ctx,
+            &json!({
+                "action": "export_bundle",
+                "accountIds": ["codex_work", agy_id],
+                "includeRoutes": true,
+                "routeScope": "linked",
+                "passphrase": "my-secret-pass",
+                "outputPath": pack_path.to_string_lossy()
+            }),
+        )
+        .unwrap();
+        assert_eq!(exp["accountCount"], 2);
+        assert_eq!(exp["routeCount"], 2);
+        let raw_pack = fs::read(&pack_path).unwrap();
+        assert!(!raw_pack.windows(12).any(|w| w == b"secret-codex"));
+        assert!(!raw_pack.windows(12).any(|w| w == b"1//0secret-r"));
+
+        // Wrong passphrase must fail
+        assert!(manage_with(
+            &ctx,
+            &json!({
+                "action": "inspect_bundle",
+                "inputPath": pack_path.to_string_lossy(),
+                "passphrase": "wrong-password"
+            })
+        )
+        .is_err());
+
+        // Simulate a NEW computer where codex port 18083 is already taken by another IP
+        let d2 = tempfile::tempdir().unwrap();
+        let ctx2 = test_ctx(d2.path());
+        let mut rmap2 = BTreeMap::new();
+        rmap2.insert("antigravity".into(), "8.8.4.4:443:u1:p1".into());
+        rmap2.insert("codex".into(), "9.9.9.9:443:other:otherpass".into());
+        save_routes_map_in(&ctx2.route_root, &rmap2).unwrap();
+
+        let preview = manage_with(
+            &ctx2,
+            &json!({
+                "action": "inspect_bundle",
+                "inputPath": pack_path.to_string_lossy(),
+                "passphrase": "my-secret-pass"
+            }),
+        )
+        .unwrap();
+        assert_eq!(preview["accounts"].as_array().unwrap().len(), 2);
+
+        let imp = manage_with(
+            &ctx2,
+            &json!({
+                "action": "import_bundle",
+                "inputPath": pack_path.to_string_lossy(),
+                "passphrase": "my-secret-pass",
+                "importRoutes": true,
+                "conflictMode": "skip"
+            }),
+        )
+        .unwrap();
+        assert_eq!(imp["importedAccounts"].as_array().unwrap().len(), 2);
+        assert_eq!(imp["importedRoutes"], 1); // antigravity deduped, codex remapped to extra-18084
+        let imported_codex = imp["vault"]["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "codex_work")
+            .unwrap();
+        assert_eq!(imported_codex["routeKey"], "extra-18084");
+
+        // Verify sample_agy helper works too
+        assert!(parse_credential("antigravity", &sample_agy("x@y.com", "t")).is_ok());
+    }
+}

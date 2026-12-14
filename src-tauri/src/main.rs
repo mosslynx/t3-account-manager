@@ -1,15 +1,27 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod accounts;
+mod bridge;
 mod catalog;
 mod diagnostic;
+mod env_config;
 mod network;
 mod routes;
 mod usage;
+mod vault;
+mod win32;
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--bridge") {
+        if bridge::run_from_stdin().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             catalog::catalog,
             diagnostic::test_gpt,
+            env_config::get_env_status,
+            env_config::save_env_config,
             routes::static_routes,
             usage::read_usage,
             network::test_proxy,

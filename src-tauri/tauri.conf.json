@@ -1,13 +1,37 @@
 {
   "productName": "Account Manager",
   "identifier": "local.t3.accountmanager",
-  "version": "0.1.0",
-  "build": { "frontendDist": "../dist" },
+  "version": "0.2.0",
+  "build": {
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
   "app": {
     "windows": [
-      { "title": "Account Manager  ·  T3 Code", "width": 1100, "height": 750, "minWidth": 920, "minHeight": 650, "center": true }
+      {
+        "title": "Account Manager  ·  T3 Code",
+        "width": 1100,
+        "height": 750,
+        "minWidth": 920,
+        "minHeight": 650,
+        "center": true
+      }
     ],
-    "security": { "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:" }
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+    }
   },
-  "bundle": {"icon":["icons/icon.ico"]}
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico"],
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper" },
+      "nsis": {
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false,
+        "installMode": "currentUser"
+      }
+    }
+  }
 }

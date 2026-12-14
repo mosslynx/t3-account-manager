@@ -1,26 +1,24 @@
 use crate::{
     catalog::{digest, home, instance, proxy_key, read, Res, KEYS},
+    env_config,
     network::{probe, write_json},
     usage::codex_exe,
+    vault,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     env,
     fs::{self, OpenOptions},
-    io::{ErrorKind, Read, Write},
-    os::windows::{fs::OpenOptionsExt, process::CommandExt},
+    io::{ErrorKind, Write},
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     thread,
     time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 
-// Embed the vault helper and stream it over stdin to avoid Windows' 32,767-char argv limit
-// without writing any executable script file to disk.
-const VAULT_HELPER: &str = include_str!("../../tools/account_vault.py");
-const VAULT_BOOTSTRAP: &str = "import json,sys; p=json.loads(sys.stdin.buffer.read().decode('utf-8')); ns={'__name__':'account_vault'}; exec(compile(p['code'],'account_vault.py','exec'),ns); ns['desktop_request'](p['request'])";
 const T3_UNDO_FILE: &str = "account-manager-t3-undo.json";
 
 pub fn valid_instance_id(id: &str) -> bool {
@@ -66,69 +64,7 @@ pub fn proxy_to_route_key(proxy: Option<&str>) -> String {
 }
 
 fn run_vault(request: Value) -> Res<Value> {
-    let timeout = match request["action"].as_str() {
-        Some("pick_file") => 300,
-        Some("export_bundle" | "inspect_bundle" | "import_bundle") => 90,
-        Some(
-            "list"
-            | "upsert"
-            | "import_credential_text"
-            | "set_t3_link"
-            | "delete"
-            | "get_credential"
-            | "capture_local"
-            | "switch_cli",
-        ) => 40,
-        _ => return Err("不支持的账号库操作".into()),
-    };
-    let python = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("无法定位本机 Python")?)
-        .join("Programs/Python/Python311/python.exe");
-    let mut child = Command::new(python)
-        .args(["-I", "-X", "utf8", "-c", VAULT_BOOTSTRAP])
-        .creation_flags(0x08000000)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| "无法启动本机 Python 3.11，请检查安装路径")?;
-    let mut input = child.stdin.take().ok_or("无法连接账号库组件")?;
-    let receiver = thread::spawn({
-        let mut stdout = child.stdout.take().ok_or("无法读取账号库输出")?;
-        move || {
-            let mut bytes = Vec::new();
-            stdout.read_to_end(&mut bytes).map(|_| bytes)
-        }
-    });
-    let payload = json!({"code": VAULT_HELPER, "request": request}).to_string();
-    let sender = thread::spawn(move || input.write_all(payload.as_bytes()));
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed().as_secs() < timeout => {
-                thread::sleep(Duration::from_millis(40));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("账号库操作超时，请刷新检查状态".into());
-            }
-        }
-    }
-    let status = child.wait().map_err(|_| "账号库响应读取失败")?;
-    if !status.success() || !matches!(sender.join(), Ok(Ok(()))) {
-        return Err("无法运行账号库组件，请检查 Python、pywin32 和 cryptography".into());
-    }
-    let output = receiver
-        .join()
-        .ok()
-        .and_then(Result::ok)
-        .ok_or("无法读取账号库状态")?;
-    let result: Value = serde_json::from_slice(&output).map_err(|_| "账号库响应异常")?;
-    if let Some(message) = result["error"].as_str() {
-        return Err(message.to_owned());
-    }
-    Ok(result)
+    vault::run(request)
 }
 
 fn acquire_t3_lock(dir: &Path) -> Res<Option<fs::File>> {
@@ -847,8 +783,7 @@ pub async fn vault_login_new(driver: String, name: String, route_key: String) ->
             ]);
             c
         } else {
-            let agy = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("找不到 AGY 安装目录")?)
-                .join("agy/bin/agy.exe");
+            let agy = env_config::resolve_agy_exe(&env_config::load())?;
             let mut c = Command::new(agy);
             c.current_dir(temp.path())
                 .env("HOME", temp.path())
@@ -1160,7 +1095,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_vault_lists_via_python() {
+    fn native_vault_lists_without_python() {
         let state = run_vault(json!({"action": "list"})).unwrap();
         assert!(state["accounts"].is_array());
         assert!(state["localCli"]["codex"].is_object());

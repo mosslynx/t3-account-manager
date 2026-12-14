@@ -1,4 +1,7 @@
-use crate::catalog::{endpoint, home, instance, proxy_key, read, Res, KEYS};
+use crate::{
+    catalog::{endpoint, home, instance, proxy_key, read, Res, KEYS},
+    env_config::{self, active_front_proxy},
+};
 use serde_json::{json, Value};
 use std::{
     fs, fs::OpenOptions, io::Write, net::TcpStream, os::windows::fs::OpenOptionsExt, path::Path,
@@ -18,17 +21,30 @@ pub fn needs_clash(raw: &str) -> bool {
     }
 }
 
-fn check_route(raw: &str, mut connect: impl FnMut(&str) -> Res<()>) -> Res<()> {
+fn check_route_with_front(
+    raw: &str,
+    front: Option<&str>,
+    mut connect: impl FnMut(&str) -> Res<()>,
+) -> Res<()> {
     let address = endpoint(raw)?;
     if needs_clash(&address) {
-        connect(CLASH).map_err(|_| "Clash 前置端口 7897 不可达，请先启动 Clash 并确认端口。")?;
-        connect(&address).map_err(|_| format!("Clash 端口可达，本地桥接 {address} 不可达。"))
+        if let Some(front_addr) = front {
+            connect(front_addr)
+                .map_err(|_| format!("前置代理 {front_addr} 不可达，请先启动或切换直连模式。"))?;
+            connect(&address).map_err(|_| format!("前置代理可达，本地桥接 {address} 不可达。"))
+        } else {
+            connect(&address).map_err(|_| format!("本地桥接 {address} 不可达。"))
+        }
     } else {
         connect(&address)
     }
 }
+fn check_route(raw: &str, connect: impl FnMut(&str) -> Res<()>) -> Res<()> {
+    check_route_with_front(raw, Some(CLASH), connect)
+}
 pub fn probe(raw: &str) -> Res<()> {
-    check_route(raw, connect_tcp)
+    let front = active_front_proxy(&env_config::load());
+    check_route_with_front(raw, front.as_deref(), connect_tcp)
 }
 fn connect_tcp(raw: &str) -> Res<()> {
     let url = Url::parse(&endpoint(raw)?).map_err(|_| "代理地址无效")?;
@@ -43,9 +59,14 @@ fn connect_tcp(raw: &str) -> Res<()> {
 #[tauri::command]
 pub async fn test_proxy(raw: String) -> Res<String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let front = active_front_proxy(&env_config::load());
         probe(&raw)?;
         Ok(if needs_clash(&endpoint(&raw)?) {
-            "Clash 与桥接端口均可达，静态出口尚未验证。"
+            if front.is_some() {
+                "前置代理与内置桥接端口均可达，静态出口尚未验证。"
+            } else {
+                "直连模式内置桥接端口可达，静态出口尚未验证。"
+            }
         } else {
             "TCP 端口可达，尚未验证协议、身份或出口 IP。"
         }

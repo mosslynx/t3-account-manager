@@ -1,13 +1,14 @@
 {
   "name": "t3-account-manager",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit && vite build",
     "desktop": "npm run build && cargo run --manifest-path src-tauri/Cargo.toml",
     "test": "npm run build && cargo test --manifest-path src-tauri/Cargo.toml",
-    "package": "npm run build && cargo build --locked --release --manifest-path src-tauri/Cargo.toml"
+    "package": "npm run build && cargo build --locked --release --manifest-path src-tauri/Cargo.toml",
+    "installer": "tauri build --bundles nsis"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.10.0",
@@ -16,6 +17,7 @@
     "react-dom": "^19.2.0"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "prettier": "^3.10.2",

@@ -1,18 +1,30 @@
 [package]
 name = "account-manager"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [build-dependencies]
-tauri-build = "2"
+tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["custom-protocol"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = {version = "1", features = ["preserve_order"]}
+serde_json = { version = "1", features = ["preserve_order"] }
 url = "2"
 tempfile = "3"
 sha2 = "0.11"
+base64 = "0.22"
+aes-gcm = "0.10"
+scrypt = { version = "0.11", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Credentials",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+] }
 
 [profile.release]
 strip = true

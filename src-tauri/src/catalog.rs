@@ -1,19 +1,15 @@
+use crate::env_config;
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    env, fs,
+    fs,
     path::{Path, PathBuf},
 };
 use url::Url;
 
 pub type Res<T> = Result<T, String>;
 pub fn home() -> Res<PathBuf> {
-    let root = env::var_os("T3CODE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".t3")))
-        .filter(|p| p.is_absolute())
-        .ok_or("找不到本机 T3 数据目录")?;
-    Ok(root.join("userdata"))
+    Ok(env_config::resolve_t3_root(&env_config::load())?.join("userdata"))
 }
 
 pub fn read(dir: &Path) -> Res<Value> {

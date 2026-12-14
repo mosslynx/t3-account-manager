@@ -25,11 +25,13 @@ import { Artwork } from "./Artwork";
 import { GptTest } from "./GptTest";
 import { Usage, useUsage } from "./Usage";
 import {
+  EnvSettingsModal,
   RouteEditor,
   RoutePanel,
   routeFor,
   routeName,
   localAddress,
+  type EnvStatus,
   type Route,
   type Routes,
 } from "./Routes";
@@ -136,7 +138,9 @@ function App() {
   const [testing, test] = useState<Account | null>(null);
   const [vault, setVault] = useState<VaultState | null>(null);
   const [vaultModal, setVaultModal] = useState(false);
-  const modal = !!editing || !!routeEdit || !!testing || vaultModal;
+  const [envStatus, setEnvStatus] = useState<EnvStatus | null>(null);
+  const [envOpen, setEnvOpen] = useState(false);
+  const modal = !!editing || !!routeEdit || !!testing || vaultModal || envOpen;
   const { instances } = data;
   const [checked, setChecked] = useState(0);
   const problems = instances.filter((a) => a.enabled && issue(a, routes));
@@ -200,15 +204,35 @@ function App() {
       // Keep previous vault state if unavailable
     }
   }
+  async function loadEnv() {
+    try {
+      setEnvStatus(await invoke<EnvStatus>("get_env_status"));
+    } catch {
+      // Optional diagnostic
+    }
+  }
   async function load(next?: Catalog) {
+    let catalogErr: unknown = null;
     try {
       next ??= await invoke<Catalog>("catalog");
     } catch (e) {
-      syncFailed();
-      throw e;
+      catalogErr = e;
     }
-    await readRoutes("verify", next);
-    await loadVault();
+    if (catalogErr) {
+      // If T3 had already been synced before, keep existing fail-closed behavior for quota/binding.
+      // On a fresh PC without T3 Code yet, still load routes & vault so local CLI and .t3pack work!
+      if (data.instances.length > 0) {
+        syncFailed();
+        await Promise.all([loadVault(), loadEnv()]);
+        throw catalogErr;
+      }
+      syncFail(
+        "未检测到本机 T3 Code 配置，可先使用「账号管理」和「网络配置」（导入迁移包、切换本地 CLI）。",
+      );
+      await Promise.all([readRoutes("verify"), loadVault(), loadEnv()]);
+      return;
+    }
+    await Promise.all([readRoutes("verify", next), loadVault(), loadEnv()]);
     syncFail("");
   }
   useEffect(() => {
@@ -356,9 +380,15 @@ function App() {
         {page === 1 && (
           <RoutePanel
             routes={routes}
+            envStatus={envStatus}
             proxies={instances.map((a) => a.proxy)}
             busy={busy}
             verify={() => void task(load)}
+            openEnv={() => {
+              err("");
+              tell("");
+              setEnvOpen(true);
+            }}
             edit={(r) => {
               err("");
               tell("");
@@ -510,6 +540,19 @@ function App() {
             routeRevision: routes.revision,
           }}
           close={() => test(null)}
+        />
+      )}
+      {envOpen && (
+        <EnvSettingsModal
+          envStatus={envStatus}
+          busy={busy}
+          close={() => setEnvOpen(false)}
+          onSaved={async (next) => {
+            setEnvStatus(next);
+            setEnvOpen(false);
+            await task(load);
+            tell("已保存环境与代理模式配置，并重新核验出口。");
+          }}
         />
       )}
       {routeEdit && routes && (

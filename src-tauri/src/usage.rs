@@ -1,5 +1,6 @@
 use crate::{
     catalog::{home, instance, read, Res},
+    env_config,
     network::probe,
 };
 use serde::Serialize;
@@ -87,19 +88,7 @@ fn parse_codex(v: &Value) -> Vec<Window> {
 }
 
 pub(crate) fn codex_exe() -> Res<PathBuf> {
-    let paths = env::var_os("PATH").unwrap_or_default();
-    for dir in env::split_paths(&paths).filter(|p| p.is_absolute()) {
-        for file in [
-            "codex.exe",
-            "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
-        ] {
-            let exe = dir.join(file);
-            if exe.is_file() {
-                return Ok(exe);
-            }
-        }
-    }
-    Err("找不到 Codex CLI".into())
+    env_config::resolve_codex_exe(&env_config::load())
 }
 
 fn rpc_error(error: &Value) -> &'static str {
@@ -322,9 +311,7 @@ pub(crate) fn instance_command(cfg: &Value, id: &str, expected: &str) -> Res<Com
     probe(addr)?;
     let agy = a.driver == "antigravity";
     let mut cmd = if agy {
-        Command::new(
-            PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("找不到 AGY")?).join("agy/bin/agy.exe"),
-        )
+        Command::new(env_config::resolve_agy_exe(&env_config::load())?)
     } else {
         let mut cmd = Command::new(codex_exe()?);
         cmd.env_remove("CODEX_HOME");

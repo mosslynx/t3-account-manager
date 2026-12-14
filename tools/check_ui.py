@@ -21,6 +21,7 @@ with sync_playwright() as pw:
    {id:'codex_studio',driver:'codex',name:'Studio Alpha',routeKey:'codex',t3InstanceId:'',hint:'st***@ex***.com',identity:'codex:2',fingerprint:'fp2',createdAt:1,updatedAt:1,localActive:false},
    {id:'agy_main',driver:'antigravity',name:'Antigravity 主号',routeKey:'antigravity',t3InstanceId:'a4',hint:'ag***@gm***.com',identity:'agy:1',fingerprint:'fp3',createdAt:1,updatedAt:1,localActive:false}
  ];
+ window.envState={config:{proxyMode:'front',frontProxy:'http://127.0.0.1:7897',codexPath:'',agyPath:'',t3Home:''},frontReachable:true,codexFound:true,codexResolved:'C:\\bin\\codex.exe',agyFound:true,agyResolved:'C:\\bin\\agy.exe',t3Found:true,t3Resolved:'C:\\Users\\demo\\.t3',curlFound:true};
  window.vaultEvents=[];
  const vaultPayload=()=>({
    revision:'v'+vaultAccounts.length,
@@ -32,6 +33,8 @@ with sync_playwright() as pw:
  });
  window.calls=[];window.concurrent=0;window.peak=0;
  window.__TAURI_INTERNALS__={invoke:async (cmd, args)=>{
+ if(cmd==='get_env_status')return structuredClone(envState);
+ if(cmd==='save_env_config'){ envState.config=structuredClone(args.config); vaultEvents.push('env:'+args.config.proxyMode); return structuredClone(envState); }
  if(cmd==='vault_list')return vaultPayload();
  if(cmd==='vault_capture_existing'){ vaultEvents.push('capture'); return {imported:2,skipped:0,vault:vaultPayload()}; }
  if(cmd==='vault_switch_cli'){
@@ -211,6 +214,17 @@ with sync_playwright() as pw:
     p.get_by_text("添加线路", exact=False).click()
     assert L("input[name=host]").input_value() == ""
     L(".dialog header button").click()
+    # Test Environment Diagnostics & Proxy Mode modal
+    L(".route").get_by_role("button", name="环境设置", exact=True).click()
+    L(".dialog").get_by_role("button", name="直连静态 SOCKS5（无需 Clash）", exact=True).click()
+    L(".dialog").get_by_role("button", name="保存环境配置", exact=True).click()
+    L(".dialog").wait_for(state="hidden")
+    assert p.evaluate("vaultEvents.includes('env:direct')")
+    # Restore front mode for remaining network checks
+    L(".route").get_by_role("button", name="环境设置", exact=True).click()
+    L(".dialog").get_by_role("button", name="经前置代理链式转发（Clash）", exact=True).click()
+    L(".dialog").get_by_role("button", name="保存环境配置", exact=True).click()
+    L(".dialog").wait_for(state="hidden")
     L("article .action").nth(1).click()
     assert L(".dialog select").input_value() == "codex"
     snap("dialog")

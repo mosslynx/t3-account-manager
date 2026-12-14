@@ -2,12 +2,15 @@
 
 Windows 本地工具，用于统一管理 Codex 与 Antigravity（AGY）账号库，支持一键切换本机 CLI 登录态、在 T3 Code 中增删与同步实例、按实例绑定静态代理、双站核验出口 IP、显示剩余额度，以及通过口令加密包（`.t3pack`）跨电脑导入导出账号与可选代理配置。刷新和查询额度不会发题，GPT 测试需要手动开始。
 
-## 使用
+## 使用（零外部依赖，开箱即用）
 
-1. 先启动 Clash，确认本机 7897 端口可用，再打开 [Account Manager](release/account-manager.exe)。程序会按需启动专用桥接。
-2. 在「代理与用量」查看每个 T3 实例的出口 IP、验证状态和额度。黄绿色和紫色卡片用于筛选，橙色卡片统计已启用且通过核验的实例，点击可进入「网络配置」。眼睛按钮仅隐藏账号名与脱敏标识，代理地址仍然可见。
-3. 在「账号管理」点击「纳管本机」可将当前 T3 实例及本机 CLI 登录态收录进加密账号库；也可点击「新增账号」选择代理线路启动 CLI 登录或直接导入凭据文件（`auth.json` / `antigravity-oauth-token`）。
-4. 「刷新」会重新读取实例、核验出口并查询可用额度。行内刷新只查询该实例。没有打开编辑框且程序空闲时，每 15 秒检查一次 T3 实例配置，发现变化即刷新，约每 120 秒重新核验出口和更新额度。同步失败时保留上次列表，暂停查询和绑定。
+本程序已将加密账号库、Windows 凭据管理器同步、`.t3pack` 跨机加解密以及静态代理桥接（`--bridge`）全部原生编译进单个可执行文件，**新电脑无需安装 Python、pip 依赖或 Clash Verge / Mihomo**。
+
+1. 在新电脑直接运行 Windows 安装包 [Account-Manager-Setup.exe](release/Account-Manager-Setup.exe)（支持当前用户免管理员安装，自动创建开始菜单/桌面快捷方式并检测 WebView2），或直接运行绿色便携版 [account-manager.exe](release/account-manager.exe)。
+2. 如果新电脑尚未安装或尚未启动过 T3 Code，打开程序后仍可直接使用 **「账号管理」** 和 **「网络配置」**（导入 `.t3pack` 迁移包、启动内置代理桥接、一键切换本机 Codex / AGY CLI）。
+3. 在「网络配置 → 环境设置」中可查看本机环境体检状态，并自由切换 **「经前置代理链式转发（默认 Clash 7897，可改端口）」** 或 **「直连静态 SOCKS5（无需 Clash）」**，也支持自定义 Codex / AGY / T3 路径。
+4. 在「代理与用量」查看每个 T3 实例的出口 IP、验证状态和额度。黄绿色和紫色卡片用于筛选，橙色卡片统计已启用且通过核验的实例，点击可进入「网络配置」。眼睛按钮仅隐藏账号名与脱敏标识，代理地址仍然可见。
+5. 「刷新」会重新读取实例、核验出口并查询可用额度。行内刷新只查询该实例。没有打开编辑框且程序空闲时，每 15 秒检查一次 T3 实例配置，发现变化即刷新，约每 120 秒重新核验出口和更新额度。同步失败时保留上次列表，暂停查询和绑定。
 
 [首页](release/accounts.png) · [账号管理](release/vault.png) · [多个 AGY 实例](release/multi.png) · [出口告警](release/warning.png) · [网络配置](release/network.png)。预览均使用模拟数据。
 
@@ -54,22 +57,18 @@ Windows 本地工具，用于统一管理 Codex 与 Antigravity（AGY）账号�
 
 ## 本机环境与线路维护
 
-管理器读取 `%T3CODE_HOME%\userdata\settings.json`，未设环境变量时使用 `%USERPROFILE%\.t3\userdata\settings.json`。程序内嵌桥接与账号库脚本，依赖本机 `%LOCALAPPDATA%\Programs\Python\Python311\python.exe`、pywin32、psutil、cryptography、curl.exe 和 Clash Verge 的 verge-mihomo.exe。未添加开机启动项。
+管理器默认自动探测 T3 Code（`%T3CODE_HOME%` 或 `%USERPROFILE%\.t3`）、`codex.exe` 与 `agy.exe`，也支持在「网络配置 → 环境设置」中手动指定路径，配置保存在 `%LOCALAPPDATA%\T3AccountManager\env.json`。
 
-「添加线路」和「编辑线路」接受 SOCKS5 公网 IPv4、端口及认证信息。凭据由 Windows DPAPI 按当前用户加密，保存在 `%LOCALAPPDATA%\T3AccountManager\routes\upstreams.dpapi`。编辑时需要重新输入，界面不回显。保存会短暂重启专用桥接，双站验证通过后才替换加密配置，失败时尝试恢复原桥接。入口范围为 18082 至 18099。
+程序内置轻量级 Rust 代理桥接（通过自身 `--bridge` 后台子进程运行，关闭主窗口后继续服务 T3），配置经匿名 `stdin` 管道传入不落明文文件，断线即停止转发不回退。支持「经前置代理链式转发（默认 `127.0.0.1:7897`，端口可改）」与「直连静态 SOCKS5（无需 Clash）」两种模式，仅依赖 Windows 系统自带的 `System32\curl.exe` 做双站出口复核。未添加开机启动项。
 
-可用 `python -X utf8 tools/static_routes.py verify` 复核出口，或使用 `release/start-routes.cmd` 启动桥接，后者依赖 release 和 tools 的相对位置。批量迁移仅用于旧入口 18080 或未配置代理的实例。完全退出 T3 后，`python -X utf8 tools/bind_routes.py apply` 会验证线路并批量保存，`python -X utf8 tools/bind_routes.py undo` 可恢复迁移前绑定。批量撤销记录与界面的单实例记录独立。
+「添加线路」和「编辑线路」接受 SOCKS5 公网 IPv4、端口及认证信息。凭据由 Windows DPAPI 按当前用户加密，保存在 `%LOCALAPPDATA%\T3AccountManager\routes\upstreams.dpapi`。编辑时需要重新输入，界面不回显。保存会短暂重启内置桥接，双站验证通过后才替换加密配置，失败时尝试恢复原桥接。入口范围为 18082 至 18099。
 
-## 构建与验证
+## 构建与打包安装包
 
-前端位于 `src/`，Rust 的实例读取、绑定、账号同步、桥接调用和用量查询位于 `src-tauri/src/`，桥接与加密账号库脚本位于 `tools/static_routes.py` 和 `tools/account_vault.py`。安装依赖后运行 `npm run package`，产物为 `src-tauri/target/release/account-manager.exe`，交付目录中的副本需要另行更新。
-
-界面回归使用 Python Playwright 和 Chromium，自动生成预览图。带 `--include-ignored` 的 Rust 测试会访问本机真实线路和额度服务。
+前端位于 `src/`，全部核心逻辑（实例读取、代理绑定、内置 `--bridge` 桥接、DPAPI 账号库、`.t3pack` 加密与用量查询）位于 `src-tauri/src/`。运行 `npm run installer` 可生成标准 Windows NSIS 安装程序（`src-tauri/target/release/bundle/nsis/Account Manager_0.2.0_x64-setup.exe`），运行 `npm run package` 可生成绿色单文件 `src-tauri/target/release/account-manager.exe`。
 
     npm run build
     python -X utf8 tools/check_ui.py
-    python -X utf8 tools/test_static_routes.py
-    python -X utf8 tools/test_account_vault.py
     cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
     cargo test --release --locked --manifest-path src-tauri/Cargo.toml -- --include-ignored --skip diagnostic::tests::live_gpt
-    cargo build --release --locked --manifest-path src-tauri/Cargo.toml
+    npm run installer
