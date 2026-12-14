@@ -163,6 +163,7 @@ export function AccountsPanel({
         a.id,
         displayHint(a),
         routeInfo(a.routeKey)?.host ?? a.routeKey,
+        routeInfo(a.routeKey)?.label ?? "",
       ]
         .join(" ")
         .toLowerCase()

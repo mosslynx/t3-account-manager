@@ -1,7 +1,7 @@
 {
   "productName": "Account Manager",
   "identifier": "local.t3.accountmanager",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "build": {
     "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"

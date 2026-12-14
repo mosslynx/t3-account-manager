@@ -3,8 +3,9 @@ use crate::{
     catalog::{digest, Res},
     env_config,
     routes::{
-        allowed_route_port, atomic_write_bytes, is_global_ipv4, load_routes_map_in,
-        ordered_route_keys, parse_route_entry, save_routes_map_in, stop_bridge_in,
+        allowed_route_port, atomic_write_bytes, is_global_ipv4, load_route_labels_in,
+        load_routes_map_in, ordered_route_keys, parse_route_entry, sanitize_route_label,
+        save_route_labels_in, save_routes_map_in, stop_bridge_in,
     },
     win32::{
         cred_read_utf8, cred_write_utf8, dpapi_protect, dpapi_unprotect, pick_file_dialog,
@@ -1579,6 +1580,7 @@ fn action_export_bundle(ctx: &VaultContext, req: &Value) -> Res<Value> {
     let mut exported_routes = Vec::new();
     if include_routes {
         let routes = load_routes_map_in(&ctx.route_root).unwrap_or_default();
+        let labels = load_route_labels_in(&ctx.route_root);
         for key in ordered_route_keys() {
             let Some(raw) = routes.get(&key) else {
                 continue;
@@ -1594,6 +1596,7 @@ fn action_export_bundle(ctx: &VaultContext, req: &Value) -> Res<Value> {
             };
             exported_routes.push(json!({
                 "key": key,
+                "label": labels.get(&key).cloned().unwrap_or_default(),
                 "localPort": local_port,
                 "host": parsed.host,
                 "port": parsed.port,
@@ -1760,8 +1763,10 @@ fn action_import_bundle(ctx: &VaultContext, req: &Value) -> Res<Value> {
             .open(ctx.route_root.join("manager.lock"))
             .map_err(|_| "线路组件忙，请稍后重试")?;
         let existing_routes = load_routes_map_in(&ctx.route_root).unwrap_or_default();
+        let existing_labels = load_route_labels_in(&ctx.route_root);
         let (route_preview, key_map) = plan_route_merge(&existing_routes, &incoming_routes);
         let mut updated_routes = existing_routes.clone();
+        let mut updated_labels = existing_labels.clone();
         for (item, plan) in incoming_routes.iter().zip(route_preview.iter()) {
             let target_key = plan["mappedKey"].as_str().unwrap_or("");
             if target_key.is_empty() {
@@ -1785,15 +1790,22 @@ fn action_import_bundle(ctx: &VaultContext, req: &Value) -> Res<Value> {
                 continue;
             }
             let old_key = plan["key"].as_str().unwrap_or("").to_owned();
+            let incoming_label = sanitize_route_label(item["label"].as_str().unwrap_or(""));
             if plan["conflict"] == "same_upstream" && conflict_mode != "overwrite" {
                 remapped_routes.insert(old_key.clone(), json!(target_key));
                 key_map_final.insert(old_key, target_key.to_owned());
+                if !incoming_label.is_empty() && !updated_labels.contains_key(target_key) {
+                    updated_labels.insert(target_key.to_owned(), incoming_label);
+                }
                 continue;
             }
             updated_routes.insert(
                 target_key.to_owned(),
                 format!("{ip}:{port}:{username}:{password}"),
             );
+            if !incoming_label.is_empty() {
+                updated_labels.insert(target_key.to_owned(), incoming_label);
+            }
             remapped_routes.insert(old_key.clone(), json!(target_key));
             key_map_final.insert(old_key, target_key.to_owned());
             imported_routes += 1;
@@ -1801,6 +1813,9 @@ fn action_import_bundle(ctx: &VaultContext, req: &Value) -> Res<Value> {
         if updated_routes != existing_routes {
             let _ = stop_bridge_in(&ctx.route_root);
             save_routes_map_in(&ctx.route_root, &updated_routes)?;
+        }
+        if updated_labels != existing_labels {
+            let _ = save_route_labels_in(&ctx.route_root, &updated_labels);
         }
         for (k, v) in key_map {
             key_map_final.entry(k).or_insert(v);

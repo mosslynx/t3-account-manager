@@ -2,7 +2,9 @@ use crate::{
     bridge::{BridgeConfig, BridgeRoute},
     catalog::{digest, Res},
     env_config::{self, active_front_proxy, resolve_curl_exe, tcp_reachable},
-    win32::{dpapi_protect, dpapi_unprotect, is_pid_matching_exe, terminate_pid},
+    win32::{
+        dpapi_protect, dpapi_unprotect, find_pids_by_exe_name, is_pid_matching_exe, terminate_pid,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -46,6 +48,52 @@ pub fn routes_root() -> Res<PathBuf> {
 
 pub fn routes_vault_path(root: &Path) -> PathBuf {
     root.join("upstreams.dpapi")
+}
+
+pub fn routes_labels_path(root: &Path) -> PathBuf {
+    root.join("labels.json")
+}
+
+pub fn sanitize_route_label(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|&c| (c as u32) >= 32)
+        .take(40)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+pub fn load_route_labels_in(root: &Path) -> BTreeMap<String, String> {
+    let Ok(bytes) = fs::read(routes_labels_path(root)) else {
+        return BTreeMap::new();
+    };
+    let Ok(raw_map) = serde_json::from_slice::<BTreeMap<String, String>>(&bytes) else {
+        return BTreeMap::new();
+    };
+    raw_map
+        .into_iter()
+        .filter_map(|(k, v)| {
+            allowed_route_port(&k)?;
+            let clean = sanitize_route_label(&v);
+            (!clean.is_empty()).then_some((k, clean))
+        })
+        .collect()
+}
+
+pub fn save_route_labels_in(root: &Path, labels: &BTreeMap<String, String>) -> Res<()> {
+    let mut cleaned = BTreeMap::new();
+    for (k, v) in labels {
+        if allowed_route_port(k).is_none() {
+            continue;
+        }
+        let clean = sanitize_route_label(v);
+        if !clean.is_empty() {
+            cleaned.insert(k.clone(), clean);
+        }
+    }
+    let payload = serde_json::to_vec_pretty(&cleaned).map_err(|_| "序列化线路名称失败")?;
+    atomic_write_bytes(&routes_labels_path(root), &payload)
 }
 
 fn bridge_pid_path(root: &Path) -> PathBuf {
@@ -190,10 +238,51 @@ fn read_owned_bridge(root: &Path) -> Option<BridgePidInfo> {
     }
 }
 
+fn stop_legacy_mihomo_bridge(root: &Path) {
+    let pids = find_pids_by_exe_name("verge-mihomo.exe");
+    if pids.is_empty() {
+        return;
+    }
+    let marker = root.to_string_lossy().to_ascii_lowercase();
+    if marker.is_empty() {
+        return;
+    }
+    let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+        .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    let Ok(out) = Command::new(ps)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_Process -Filter \"Name='verge-mihomo.exe'\" | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }",
+        ])
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let Some((pid_s, cmd)) = line.split_once('\t') else {
+            continue;
+        };
+        let cmd_low = cmd.to_ascii_lowercase();
+        if cmd_low.contains(&marker) && cmd_low.contains("-d") {
+            if let Ok(pid) = pid_s.trim().parse::<u32>() {
+                let _ = terminate_pid(pid, 4000);
+            }
+        }
+    }
+}
+
 pub(crate) fn stop_bridge_in(root: &Path) -> Res<()> {
     if let Some(info) = read_owned_bridge(root) {
         let _ = terminate_pid(info.pid, 4000);
     }
+    stop_legacy_mihomo_bridge(root);
     let _ = fs::remove_file(bridge_pid_path(root));
     Ok(())
 }
@@ -420,54 +509,119 @@ fn manage_in(root: &Path, request: &Value) -> Res<Value> {
 
     let mut version = routes_revision_in(root);
     let mut routes = load_routes_map_in(root)?;
+    let mut labels = load_route_labels_in(root);
     let mut readings: HashMap<String, Vec<Option<String>>> = HashMap::new();
     let mut warning = String::new();
     let mut running = false;
 
     if action == "save" {
-        if !front_ok {
-            let label = front_url.as_deref().unwrap_or("前置代理");
-            return Err(format!(
-                "前置代理 {label} 不可达，请先启动或切换为直连 SOCKS5 模式"
-            ));
-        }
         let expected_rev = request["revision"].as_str().unwrap_or("");
         if expected_rev != version {
             return Err("配置已变化，请刷新".into());
         }
-        let (key, updated) = replace_route_in_map(&routes, request)?;
-        let prev_bridge = read_owned_bridge(root);
-        let had_prev = prev_bridge.is_some();
-        if had_prev {
+        let req_key = request["key"].as_str().unwrap_or("").trim();
+        let req_label = sanitize_route_label(request["label"].as_str().unwrap_or(""));
+        let req_host = request["host"].as_str().unwrap_or("").trim();
+        let req_port = request["port"].as_u64().unwrap_or(0);
+        let req_user = request["username"].as_str().unwrap_or("");
+        let req_pass = request["password"].as_str().unwrap_or("");
+
+        // Fast path: rename-only edit on an existing route (host/port unchanged & empty credentials)
+        let rename_only = !req_key.is_empty()
+            && req_user.is_empty()
+            && req_pass.is_empty()
+            && routes
+                .get(req_key)
+                .and_then(|raw| parse_route_entry(raw).ok())
+                .is_some_and(|cur| cur.host == req_host && u64::from(cur.port) == req_port);
+
+        if rename_only {
+            let prev_label = labels.get(req_key).map(String::as_str).unwrap_or("");
+            if req_label == prev_label {
+                return Err("线路名称与配置均没有变化".into());
+            }
+            if req_label.is_empty() {
+                labels.remove(req_key);
+            } else {
+                labels.insert(req_key.to_owned(), req_label);
+            }
+            save_route_labels_in(root, &labels)?;
+            let expected_ports: Vec<u16> = ordered_route_keys()
+                .into_iter()
+                .filter(|k| routes.contains_key(k))
+                .filter_map(|k| allowed_route_port(&k))
+                .collect();
+            running = !expected_ports.is_empty() && expected_ports.iter().all(|&p| port_open(p));
+        } else {
+            if !front_ok {
+                let label = front_url.as_deref().unwrap_or("前置代理");
+                return Err(format!(
+                    "前置代理 {label} 不可达，请先启动或切换为直连 SOCKS5 模式"
+                ));
+            }
+            let (key, updated) = replace_route_in_map(&routes, request)?;
+            let prev_bridge = read_owned_bridge(root);
+            let had_prev = prev_bridge.is_some() || !routes.is_empty();
             stop_bridge_in(root)?;
-        }
-        match start_builtin_bridge(root, &updated, front_url.as_deref()) {
-            Ok(_) => {
-                let mut single = BTreeMap::new();
-                single.insert(key.clone(), updated[&key].clone());
-                let checked = measure_routes(&single);
-                let expected_host = request["host"].as_str().unwrap_or("").trim();
-                let passed = checked.get(&key).is_some_and(|vals| {
-                    vals.len() == SITES.len()
-                        && vals.iter().all(|ip| ip.as_deref() == Some(expected_host))
-                });
-                if !passed || expected_rev != routes_revision_in(root) {
-                    let _ = stop_bridge_in(root);
+            match start_builtin_bridge(root, &updated, front_url.as_deref()) {
+                Ok(_) => {
+                    let mut single = BTreeMap::new();
+                    single.insert(key.clone(), updated[&key].clone());
+                    let checked = measure_routes(&single);
+                    let expected_host = request["host"].as_str().unwrap_or("").trim();
+                    let passed = checked.get(&key).is_some_and(|vals| {
+                        vals.len() == SITES.len()
+                            && vals.iter().all(|ip| ip.as_deref() == Some(expected_host))
+                    });
+                    if !passed || expected_rev != routes_revision_in(root) {
+                        let _ = stop_bridge_in(root);
+                        if had_prev {
+                            let _ = start_builtin_bridge(root, &routes, front_url.as_deref());
+                        }
+                        return Err("启动或双站验证失败，未保存新线路".into());
+                    }
+                    version = save_routes_map_in(root, &updated)?;
+                    if req_label.is_empty() {
+                        labels.remove(&key);
+                    } else {
+                        labels.insert(key.clone(), req_label);
+                    }
+                    let _ = save_route_labels_in(root, &labels);
+                    routes = updated;
+                    readings = checked;
+                    running = true;
+                }
+                Err(err) => {
                     if had_prev {
                         let _ = start_builtin_bridge(root, &routes, front_url.as_deref());
                     }
-                    return Err("启动或双站验证失败，未保存新线路".into());
+                    return Err(err);
                 }
-                version = save_routes_map_in(root, &updated)?;
-                routes = updated;
-                readings = checked;
-                running = true;
             }
-            Err(err) => {
-                if had_prev {
-                    let _ = start_builtin_bridge(root, &routes, front_url.as_deref());
-                }
-                return Err(err);
+        }
+    } else if action == "delete" {
+        let expected_rev = request["revision"].as_str().unwrap_or("");
+        if expected_rev != version {
+            return Err("配置已变化，请刷新".into());
+        }
+        let req_key = request["key"].as_str().unwrap_or("").trim();
+        if !req_key.starts_with("extra-") {
+            return Err("默认基础线路（18082 / 18083）受保护，仅支持删除额外添加的线路".into());
+        }
+        if !routes.contains_key(req_key) {
+            return Err("线路不存在，请刷新".into());
+        }
+        let mut updated = routes.clone();
+        updated.remove(req_key);
+        stop_bridge_in(root)?;
+        version = save_routes_map_in(root, &updated)?;
+        labels.remove(req_key);
+        let _ = save_route_labels_in(root, &labels);
+        routes = updated;
+        if !routes.is_empty() && front_ok {
+            match start_builtin_bridge(root, &routes, front_url.as_deref()) {
+                Ok(_) => running = true,
+                Err(e) => warning = e,
             }
         }
     } else if matches!(action, "ensure" | "verify") {
@@ -529,6 +683,7 @@ fn manage_in(root: &Path, request: &Value) -> Res<Value> {
         let res_vec = readings.get(&key).cloned().unwrap_or_default();
         items.push(json!({
             "key": key,
+            "label": labels.get(&key).cloned().unwrap_or_default(),
             "local": local,
             "host": parsed.host,
             "port": parsed.port,
@@ -602,6 +757,54 @@ mod tests {
         .unwrap();
         assert_eq!(key, "antigravity");
         assert_eq!(updated[&key], "1.1.1.1:443:u:p");
+    }
+
+    #[test]
+    fn route_labels_rename_only_and_delete_extra_route() {
+        let d = tempfile::tempdir().unwrap();
+        let mut map = BTreeMap::new();
+        map.insert("antigravity".into(), "8.8.4.4:443:u1:p1".into());
+        map.insert("extra-18084".into(), "1.1.1.1:443:u2:p2".into());
+        let rev = save_routes_map_in(d.path(), &map).unwrap();
+
+        // Rename-only edit succeeds without credentials or bridge restart
+        let res = manage_in(
+            d.path(),
+            &json!({
+                "action": "save",
+                "revision": rev,
+                "key": "extra-18084",
+                "label": "  日本住宅-01  ",
+                "host": "1.1.1.1",
+                "port": 443,
+                "username": "",
+                "password": ""
+            }),
+        )
+        .unwrap();
+        let extra = res["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["key"] == "extra-18084")
+            .unwrap();
+        assert_eq!(extra["label"], "日本住宅-01");
+
+        // Primary route cannot be deleted
+        assert!(manage_in(
+            d.path(),
+            &json!({"action": "delete", "revision": rev, "key": "antigravity"})
+        )
+        .is_err());
+
+        // Extra route can be deleted and its label is cleaned up
+        let after_del = manage_in(
+            d.path(),
+            &json!({"action": "delete", "revision": rev, "key": "extra-18084"}),
+        )
+        .unwrap();
+        assert_eq!(after_del["items"].as_array().unwrap().len(), 1);
+        assert!(load_route_labels_in(d.path()).get("extra-18084").is_none());
     }
 
     #[test]

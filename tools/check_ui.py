@@ -131,12 +131,20 @@ with sync_playwright() as pw:
    return {correct:[true,true,false,true],seconds:12};
  }
  if(cmd==='static_routes'){
-   const {action}=args.request;
-   const items=['antigravity','codex'].map((key,i)=>{
+   const {action, key, label, username, password}=args.request;
+   window.routeLabels=window.routeLabels||{};
+   if(action==='save'){
+     if(key && !username && !password){
+       window.routeLabels[key]=label||'';
+       vaultEvents.push('rlabel:'+key+':'+(label||''));
+     } else {
+       throw '启动或双站验证失败，未保存新线路';
+     }
+   }
+   const items=['antigravity','codex'].map((k,i)=>{
      const host=i?'198.51.100.23':'203.0.113.18';
-     return {key,host,local:18082+i,port:443,results:action==='verify'?[host,window.fail?null:host]:[]}
+     return {key:k,label:window.routeLabels[k]||'',host,local:18082+i,port:443,results:action==='verify'?[host,window.fail?null:host]:[]}
    });
-   if(action==='save') throw '启动或双站验证失败，未保存新线路';
    return {items,front:true,running:true,revision:'1',warning:''}
  }
  if(cmd==='save_proxy'){ window.bound=args.raw;return; }
@@ -244,15 +252,28 @@ with sync_playwright() as pw:
     assert p.get_by_text("双站验证通过").count() == 2
     snap("network")
     L(".route-card button").first.click()
+    assert L("input[name=label]").input_value() == ""
     assert L("input[name=host]").input_value() == "203.0.113.18"
     assert L("input[name=password]").input_value() == ""
     snap("static")
+    # Rename-only without credentials succeeds immediately
+    L("input[name=label]").fill("日本住宅-01")
+    p.get_by_text("保存名称").click()
+    L(".dialog").wait_for(state="hidden")
+    assert "日本住宅-01 · 18082" in L(".route-cards").inner_text()
+    # Restore default name & test credential save error path
+    L(".route-card button").first.click()
+    L("input[name=label]").fill("")
+    p.get_by_text("保存名称").click()
+    L(".dialog").wait_for(state="hidden")
+    L(".route-card button").first.click()
     L("input[name=username]").fill("sample")
     L("input[name=password]").fill("sample")
     p.get_by_text("验证并保存").click()
     assert "未保存" in L(".dialog .warning").inner_text()
     L(".dialog header button").click()
     p.get_by_text("添加线路", exact=False).click()
+    assert L("input[name=label]").input_value() == ""
     assert L("input[name=host]").input_value() == ""
     L(".dialog header button").click()
     # Test Environment Diagnostics & Proxy Mode modal

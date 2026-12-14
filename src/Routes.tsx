@@ -25,6 +25,7 @@ export type EnvStatus = {
 
 export type Route = {
   key: string;
+  label?: string;
   host: string;
   port: number;
   local: number;
@@ -41,14 +42,19 @@ export type Routes = {
 };
 
 export const localAddress = (r: Route) => "http://127.0.0.1:" + r.local;
-export const routeName = (r: Route) =>
-  (r.key === "antigravity"
-    ? "AGY 分流"
-    : r.key === "codex"
-      ? "Codex 分流"
-      : "静态线路") +
-  " " +
-  r.local;
+export const routeName = (r: Route) => {
+  const custom = r.label?.trim();
+  if (custom) return `${custom} · ${r.local}`;
+  return (
+    (r.key === "antigravity"
+      ? "AGY 分流"
+      : r.key === "codex"
+        ? "Codex 分流"
+        : "静态线路") +
+    " " +
+    r.local
+  );
+};
 export const routeFor = (routes: Routes | null, raw: string | null) =>
   routes?.items.find(
     (r) =>
@@ -164,18 +170,37 @@ export function RoutePanel({
 
 export function RouteEditor({
   route,
+  inUseCount,
   busy,
   close,
   save,
+  remove,
   error,
 }: {
   route: Route | "new";
+  inUseCount: number;
   busy: boolean;
   close: () => void;
-  save: (params: Record<string, string | number>) => void;
+  save: (
+    params: Record<string, string | number>,
+    renameOnly: boolean,
+  ) => void;
+  remove?: (key: string) => void;
   error: string;
 }) {
   const current = route === "new" ? null : route;
+  const [hostVal, setHostVal] = useState(current?.host ?? "");
+  const [portVal, setPortVal] = useState(String(current?.port ?? 443));
+  const [userVal, setUserVal] = useState("");
+  const [passVal, setPassVal] = useState("");
+  const canDelete = Boolean(current && current.key.startsWith("extra-") && remove);
+  const endpointUnchanged =
+    Boolean(current) &&
+    hostVal.trim() === current?.host &&
+    Number(portVal) === current?.port;
+  const credsRequired =
+    !current || !endpointUnchanged || Boolean(userVal) || Boolean(passVal);
+
   return (
     <div className="shade">
       <form
@@ -186,13 +211,28 @@ export function RouteEditor({
           event.preventDefault();
           if (busy) return;
           const values = new FormData(event.currentTarget);
-          save({
-            key: current?.key ?? "",
-            host: String(values.get("host")).trim(),
-            port: Number(values.get("port")),
-            username: String(values.get("username")),
-            password: String(values.get("password")),
-          });
+          const label = String(values.get("label") ?? "").trim();
+          const host = String(values.get("host") ?? "").trim();
+          const port = Number(values.get("port"));
+          const username = String(values.get("username") ?? "");
+          const password = String(values.get("password") ?? "");
+          const renameOnly =
+            Boolean(current) &&
+            host === current?.host &&
+            port === current?.port &&
+            !username &&
+            !password;
+          save(
+            {
+              key: current?.key ?? "",
+              label,
+              host,
+              port,
+              username,
+              password,
+            },
+            renameOnly,
+          );
         }}
       >
         <header>
@@ -207,12 +247,22 @@ export function RouteEditor({
           </button>
         </header>
         <fieldset disabled={busy}>
+          <label>
+            线路名称（备注，可选）
+            <input
+              name="label"
+              defaultValue={current?.label ?? ""}
+              placeholder="例如：日本住宅-01、美国独享（留空使用默认名称）"
+              maxLength={40}
+            />
+          </label>
           <div className="route-fields">
             <label>
               静态 IPv4
               <input
                 name="host"
-                defaultValue={current?.host}
+                value={hostVal}
+                onChange={(e) => setHostVal(e.target.value)}
                 required
                 maxLength={15}
               />
@@ -222,7 +272,8 @@ export function RouteEditor({
               <input
                 type="number"
                 name="port"
-                defaultValue={current?.port ?? 443}
+                value={portVal}
+                onChange={(e) => setPortVal(e.target.value)}
                 min={1}
                 max={65535}
                 required
@@ -230,27 +281,33 @@ export function RouteEditor({
             </label>
           </div>
           <label>
-            代理用户名
+            代理用户名{current && !credsRequired ? "（仅改名可留空）" : ""}
             <input
               name="username"
               type="password"
               autoComplete="off"
-              required
+              value={userVal}
+              onChange={(e) => setUserVal(e.target.value)}
+              required={credsRequired}
               maxLength={255}
             />
           </label>
           <label>
-            代理密码
+            代理密码{current && !credsRequired ? "（仅改名可留空）" : ""}
             <input
               name="password"
               type="password"
               autoComplete="new-password"
-              required
+              value={passVal}
+              onChange={(e) => setPassVal(e.target.value)}
+              required={credsRequired}
               maxLength={255}
             />
           </label>
           <p>
-            请重新填写认证信息，原凭据不会回显。保存会短暂重启全部静态线路，双站验证通过后才替换加密配置。
+            {current
+              ? "仅修改线路名称时可留空用户名和密码，直接保存即可；修改 IP、端口或凭据需重新填写账密，双站验证通过后才替换加密配置。"
+              : "保存会短暂重启全部静态线路，双站验证通过后才替换加密配置。"}
           </p>
           {error && (
             <div className="warning" role="alert">
@@ -258,8 +315,37 @@ export function RouteEditor({
             </div>
           )}
           <div className="actions">
+            {canDelete && current && remove && (
+              <button
+                type="button"
+                className="danger-solid"
+                disabled={busy || inUseCount > 0}
+                title={
+                  inUseCount > 0
+                    ? `仍有 ${inUseCount} 个实例或账号绑定了此线路，请先解绑后再删除`
+                    : "删除该额外静态线路"
+                }
+                onClick={() => {
+                  if (
+                    window.confirm(
+                      `确认删除静态线路「${routeName(current)}」？`,
+                    )
+                  ) {
+                    remove(current.key);
+                  }
+                }}
+              >
+                删除线路
+              </button>
+            )}
             <button type="submit" className="primary">
-              {busy ? "验证中…" : "验证并保存"}
+              {busy
+                ? credsRequired
+                  ? "验证中…"
+                  : "保存中…"
+                : credsRequired
+                  ? "验证并保存"
+                  : "保存名称"}
             </button>
           </div>
         </fieldset>

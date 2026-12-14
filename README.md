@@ -62,11 +62,11 @@ Windows 本地工具，用于统一管理 Codex 与 Antigravity（AGY）账号�
 
 程序内置轻量级 Rust 代理桥接（通过自身 `--bridge` 后台子进程运行，关闭主窗口后继续服务 T3），配置经匿名 `stdin` 管道传入不落明文文件，断线即停止转发不回退。支持「经前置代理链式转发（默认 `127.0.0.1:7897`，端口可改）」与「直连静态 SOCKS5（无需 Clash）」两种模式，仅依赖 Windows 系统自带的 `System32\curl.exe` 做双站出口复核。未添加开机启动项。
 
-「添加线路」和「编辑线路」接受 SOCKS5 公网 IPv4、端口及认证信息。凭据由 Windows DPAPI 按当前用户加密，保存在 `%LOCALAPPDATA%\T3AccountManager\routes\upstreams.dpapi`。编辑时需要重新输入，界面不回显。保存会短暂重启内置桥接，双站验证通过后才替换加密配置，失败时尝试恢复原桥接。入口范围为 18082 至 18099。
+「添加线路」和「编辑线路」接受自定义线路名称（备注）、SOCKS5 公网 IPv4、端口及认证信息。凭据由 Windows DPAPI 按当前用户加密，保存在 `%LOCALAPPDATA%\T3AccountManager\routes\upstreams.dpapi`，线路名称保存在 `routes\labels.json` 并随 `.t3pack` 一起迁移。仅修改线路名称时无需重填账密或重启桥接；修改 IP、端口或凭据时会短暂重启内置桥接（并自动接管旧版 `verge-mihomo` 遗留桥接），双站验证通过后才替换加密配置，失败时尝试恢复原桥接。无实例与账号绑定的额外线路（`18084–18099`）支持在编辑框中直接删除。入口范围为 18082 至 18099。
 
 ## 构建与打包安装包
 
-前端位于 `src/`，全部核心逻辑（实例读取、代理绑定、内置 `--bridge` 桥接、DPAPI 账号库、`.t3pack` 加密与用量查询）位于 `src-tauri/src/`。运行 `npm run installer` 可生成标准 Windows NSIS 安装程序（`src-tauri/target/release/bundle/nsis/Account Manager_0.2.2_x64-setup.exe`），运行 `npm run package` 可生成绿色单文件 `src-tauri/target/release/account-manager.exe`。
+前端位于 `src/`，全部核心逻辑（实例读取、代理绑定、内置 `--bridge` 桥接、DPAPI 账号库、`.t3pack` 加密与用量查询）位于 `src-tauri/src/`。运行 `npm run installer` 可生成标准 Windows NSIS 安装程序（`src-tauri/target/release/bundle/nsis/Account Manager_0.2.3_x64-setup.exe`），运行 `npm run package` 可生成绿色单文件 `src-tauri/target/release/account-manager.exe`。
 
     npm run build
     python -X utf8 tools/check_ui.py

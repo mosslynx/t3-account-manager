@@ -155,7 +155,14 @@ function App() {
   const filtered = instances.filter(
     (a) =>
       (page === 1 || filter === "全部" || label(a) === filter) &&
-      [title(a), label(a), a.mode, address(a), routeFor(routes, a.proxy)?.host]
+      [
+        title(a),
+        label(a),
+        a.mode,
+        address(a),
+        routeFor(routes, a.proxy)?.host,
+        routeFor(routes, a.proxy)?.label,
+      ]
         .join(" ")
         .toLowerCase()
         .includes(query.trim().toLowerCase()),
@@ -558,13 +565,21 @@ function App() {
       {routeEdit && routes && (
         <RouteEditor
           route={routeEdit}
+          inUseCount={
+            routeEdit === "new"
+              ? 0
+              : instances.filter((a) => routeFor(routes, a.proxy) === routeEdit)
+                  .length +
+                (vault?.accounts.filter((a) => a.routeKey === routeEdit.key)
+                  .length ?? 0)
+          }
           busy={busy}
           error={error}
           close={() => {
             editRoute(null);
             err("");
           }}
-          save={(params) =>
+          save={(params, renameOnly) =>
             void task(async () => {
               const next = await invoke<Routes>("static_routes", {
                 request: {
@@ -573,10 +588,39 @@ function App() {
                   action: "save",
                 },
               });
+              if (renameOnly) {
+                setRoutes({
+                  ...next,
+                  items: next.items.map((item) => {
+                    const prev = routes.items.find((r) => r.key === item.key);
+                    return prev?.results.length
+                      ? { ...item, results: prev.results }
+                      : item;
+                  }),
+                });
+                editRoute(null);
+                tell("已更新线路名称。");
+              } else {
+                setRoutes(next);
+                await readRoutes("verify");
+                editRoute(null);
+                tell("已验证出口并加密保存。实例绑定保持不变。");
+              }
+            })
+          }
+          remove={(key) =>
+            void task(async () => {
+              const next = await invoke<Routes>("static_routes", {
+                request: {
+                  key,
+                  revision: routes.revision,
+                  action: "delete",
+                },
+              });
               setRoutes(next);
               await readRoutes("verify");
               editRoute(null);
-              tell("已验证出口并加密保存。实例绑定保持不变。");
+              tell("已删除静态线路。");
             })
           }
         />
