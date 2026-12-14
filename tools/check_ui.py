@@ -394,18 +394,31 @@ with sync_playwright() as pw:
     L(".dialog").wait_for(state="hidden")
     assert p.evaluate("vaultEvents.includes('addfiles:2')")
     assert L(".vault-list article").count() == 6
-    # Batch select all -> batch set route -> batch delete the 2 newly added batch accounts
+    # Batch select all -> verify checkboxes visually checked -> batch set route
     L(".vault-list .titles input[type=checkbox]").click()
     L(".vault-batch-bar").wait_for()
     assert "已选 6 个账号" in L(".vault-batch-bar").inner_text()
+    for i in range(6):
+        assert L(".vault-list article").nth(i).locator("input[type=checkbox]").is_checked()
     L(".vault-batch-bar").get_by_role("button", name="批量设线路", exact=True).click()
     L(".dialog select").select_option("codex")
     L(".dialog").get_by_role("button", name="应用到所选账号", exact=True).click()
     L(".dialog").wait_for(state="hidden")
     assert p.evaluate("vaultEvents.some(e=>e.startsWith('broute:codex:6:'))")
-    # Select the 2 batch-imported rows and batch delete them
-    L(".vault-list article").nth(4).locator("input[type=checkbox]").click()
-    L(".vault-list article").nth(5).locator("input[type=checkbox]").click()
+    # Verify direct click, Shift-click, and keyboard Space all update DOM checked state properly
+    chk3 = L(".vault-list article").nth(3).locator("input[type=checkbox]")
+    chk4 = L(".vault-list article").nth(4).locator("input[type=checkbox]")
+    chk5 = L(".vault-list article").nth(5).locator("input[type=checkbox]")
+    chk4.click()
+    assert chk4.is_checked()
+    chk5.click(modifiers=["Shift"])
+    assert chk4.is_checked() and chk5.is_checked()
+    # Test Space key toggle on chk3 (on then off)
+    chk3.focus()
+    p.keyboard.press("Space")
+    assert chk3.is_checked()
+    p.keyboard.press("Space")
+    assert not chk3.is_checked()
     assert "已选 2 个账号" in L(".vault-batch-bar").inner_text()
     L(".vault-batch-bar").get_by_role("button", name="批量删除", exact=True).click()
     L(".dialog").get_by_role("button", name="彻底删除 (2)", exact=True).click()
@@ -430,9 +443,17 @@ with sync_playwright() as pw:
     L(".dialog").wait_for(state="hidden")
     assert p.evaluate("vaultEvents.includes('import:true:skip')")
     assert L(".vault-list article").count() == 5
-    # Verify 920x650 viewport has no horizontal overflow on Accounts tab
+    # Verify 920x650 viewport has no horizontal overflow AND no row wrapping on Accounts tab
     p.set_viewport_size({"width": 920, "height": 650})
     assert L(".workspace").evaluate("el=>el.scrollWidth<=el.clientWidth")
+    for i in range(L(".vault-list article").count()):
+        row_box = L(".vault-list article").nth(i).bounding_box()
+        chk_box = L(".vault-list article").nth(i).locator(".row-check").bounding_box()
+        act_box = L(".vault-list article").nth(i).locator(".vault-row-actions").bounding_box()
+        assert row_box["height"] < 72, f"Row {i} wrapped vertically at 920px: {row_box}"
+        assert abs((chk_box["y"] + chk_box["height"] / 2) - (act_box["y"] + act_box["height"] / 2)) < 12, (
+            f"Row {i} controls misaligned at 920px: chk={chk_box} act={act_box}"
+        )
 
     assert not errors, errors
     assert p.evaluate("testRuns.length===2")

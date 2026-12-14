@@ -935,7 +935,9 @@ select {
 .row-check input[type="checkbox"] {
   width: 16px;
   height: 16px;
+  padding: 0;
   margin: 0;
+  flex: none;
   accent-color: var(--lime);
   cursor: pointer;
 }
@@ -1076,10 +1078,11 @@ fieldset label.check-row {
 fieldset label.check-row input[type="checkbox"] {
   width: 16px;
   height: 16px;
-  height: auto;
-  margin-top: 2px;
+  padding: 0;
+  margin: 2px 0 0;
   flex: none;
   accent-color: var(--lime);
+  cursor: pointer;
 }
 @keyframes spin {
   to {
@@ -1114,7 +1117,7 @@ fieldset label.check-row input[type="checkbox"] {
     padding-inline: 12px;
   }
   .vault-list .row {
-    grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.9fr) 136px 248px;
+    grid-template-columns: 24px minmax(0, 1.2fr) minmax(0, 0.85fr) 130px 246px;
     column-gap: 10px;
     padding-inline: 12px;
   }

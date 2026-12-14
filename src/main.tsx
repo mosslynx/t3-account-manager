@@ -564,6 +564,7 @@ function App() {
       )}
       {routeEdit && routes && (
         <RouteEditor
+          key={routeEdit === "new" ? "new" : routeEdit.key}
           route={routeEdit}
           inUseCount={
             routeEdit === "new"

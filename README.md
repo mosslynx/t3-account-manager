@@ -66,7 +66,7 @@ Windows 本地工具，用于统一管理 Codex 与 Antigravity（AGY）账号�
 
 ## 构建与打包安装包
 
-前端位于 `src/`，全部核心逻辑（实例读取、代理绑定、内置 `--bridge` 桥接、DPAPI 账号库、`.t3pack` 加密与用量查询）位于 `src-tauri/src/`。运行 `npm run installer` 可生成标准 Windows NSIS 安装程序（`src-tauri/target/release/bundle/nsis/Account Manager_0.2.3_x64-setup.exe`），运行 `npm run package` 可生成绿色单文件 `src-tauri/target/release/account-manager.exe`。
+前端位于 `src/`，全部核心逻辑（实例读取、代理绑定、内置 `--bridge` 桥接、DPAPI 账号库、`.t3pack` 加密与用量查询）位于 `src-tauri/src/`。运行 `npm run installer` 可生成标准 Windows NSIS 安装程序（`src-tauri/target/release/bundle/nsis/Account Manager_0.2.4_x64-setup.exe`），运行 `npm run package` 可生成绿色单文件 `src-tauri/target/release/account-manager.exe`。
 
     npm run build
     python -X utf8 tools/check_ui.py

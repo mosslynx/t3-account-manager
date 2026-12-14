@@ -119,6 +119,7 @@ export function AccountsPanel({
   const [batchRouteOpen, setBatchRouteOpen] = useState(false);
   const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
   const selectAllRef = useRef<HTMLInputElement>(null);
+  const shiftClickRef = useRef(false);
 
   const disabled = busy || working;
   const accounts = vault?.accounts ?? [];
@@ -126,9 +127,22 @@ export function AccountsPanel({
   const activeSelectedIds = selectedIds.filter((id) => accountIdSet.has(id));
   const activeSelectedSet = new Set(activeSelectedIds);
 
-  function setModal(setter: () => void, open: boolean) {
+  const anyModalOpen =
+    addOpen ||
+    Boolean(editTarget && vault) ||
+    Boolean(deleteTarget && vault) ||
+    Boolean(exportOpen && vault) ||
+    importOpen ||
+    Boolean(batchRouteOpen && vault && activeSelectedIds.length > 0) ||
+    Boolean(batchDeleteOpen && vault && activeSelectedIds.length > 0);
+
+  useEffect(() => {
+    onModalChange(anyModalOpen);
+    return () => onModalChange(false);
+  }, [anyModalOpen, onModalChange]);
+
+  function setModal(setter: () => void, _open: boolean) {
     setter();
-    onModalChange(open);
   }
 
   async function run(fn: () => Promise<void>) {
@@ -452,22 +466,20 @@ export function AccountsPanel({
                 "row " + a.driver + (isSelected ? " row-selected" : "")
               }
             >
-              <label
-                className="row-check"
-                onClick={(e) => {
-                  e.stopPropagation();
-                }}
-              >
+              <label className="row-check">
                 <input
                   type="checkbox"
                   aria-label={"选择 " + name}
                   disabled={disabled}
                   checked={isSelected}
                   onClick={(e) => {
-                    e.preventDefault();
-                    toggleSelectOne(a.id, e.shiftKey);
+                    shiftClickRef.current = e.shiftKey;
                   }}
-                  onChange={() => {}}
+                  onChange={() => {
+                    const useShift = shiftClickRef.current;
+                    shiftClickRef.current = false;
+                    toggleSelectOne(a.id, useShift);
+                  }}
                 />
               </label>
               <div className="identity">
@@ -1293,9 +1305,12 @@ function BatchRouteModal({
         syncT3: syncT3 && linkedCount > 0,
         expectedRevision: revision,
       });
-      const routeText = routeKey
-        ? `线路「${routeKey}」`
-        : "「未指定线路」";
+      const chosenRoute = routes?.items.find((r) => r.key === routeKey);
+      const routeText = chosenRoute
+        ? `线路「${routeName(chosenRoute)}」`
+        : routeKey
+          ? `线路「${routeKey}」`
+          : "「未指定线路」";
       const t3Text = res.syncedT3
         ? `，并同步更新了 ${res.syncedT3} 个 T3 实例代理`
         : "";
