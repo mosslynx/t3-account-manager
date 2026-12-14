@@ -761,6 +761,45 @@ pub async fn vault_import_credential_file(
 }
 
 #[tauri::command]
+pub async fn vault_import_credential_files(
+    driver: String,
+    name: String,
+    route_key: String,
+    file_paths: Vec<String>,
+) -> Res<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if file_paths.is_empty() {
+            return Err("请至少选择一个凭据文件".into());
+        }
+        let mut files = Vec::with_capacity(file_paths.len());
+        for raw_path in file_paths {
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let label = Path::new(trimmed)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(trimmed)
+                .to_owned();
+            match fs::read_to_string(trimmed) {
+                Ok(content) => files.push(json!({"file": label, "content": content})),
+                Err(_) => files.push(json!({"file": label, "readError": "无法读取文件"})),
+            }
+        }
+        run_vault(json!({
+            "action": "import_credential_batch",
+            "driver": driver,
+            "name": name,
+            "routeKey": route_key,
+            "files": files,
+        }))
+    })
+    .await
+    .map_err(|_| "批量导入凭据中断")?
+}
+
+#[tauri::command]
 pub async fn vault_login_new(driver: String, name: String, route_key: String) -> Res<Value> {
     tauri::async_runtime::spawn_blocking(move || {
         if !matches!(driver.as_str(), "codex" | "antigravity") {
@@ -934,6 +973,303 @@ pub async fn vault_delete_account(
     .map_err(|_| "删除账号中断")?
 }
 
+fn update_t3_proxies_batch_in(
+    t3_dir: &Path,
+    instance_ids: &[String],
+    route_key: &str,
+) -> Res<(usize, usize)> {
+    let _guard = acquire_t3_lock(t3_dir)?;
+    let original = read(t3_dir)?;
+    let mut cfg = original.clone();
+    let proxy = route_key_to_proxy(route_key);
+    let mut updated = 0usize;
+    let mut skipped = 0usize;
+
+    for id in instance_ids {
+        let Some(entry) = cfg["providerInstances"].get_mut(id) else {
+            skipped += 1;
+            continue;
+        };
+        if let Some(inst) = instance(id, entry) {
+            if inst.protected {
+                skipped += 1;
+                continue;
+            }
+        }
+        let mut env_list = entry["environment"].as_array().cloned().unwrap_or_default();
+        env_list.retain(|e| !proxy_key(e));
+        if let Some(ref addr) = proxy {
+            for key in KEYS {
+                env_list.push(json!({"name": key, "value": addr, "sensitive": false}));
+            }
+            let has_no_proxy = env_list.iter().any(|e| {
+                e["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("NO_PROXY"))
+            });
+            if !has_no_proxy {
+                env_list.push(json!({
+                    "name": "NO_PROXY",
+                    "value": "localhost,127.0.0.1,::1",
+                    "sensitive": false
+                }));
+            }
+        }
+        entry["environment"] = Value::Array(env_list);
+        updated += 1;
+    }
+
+    if updated > 0 {
+        if read(t3_dir)? != original {
+            return Err("T3 配置已变更，未写入代理更新".into());
+        }
+        write_json(t3_dir, &t3_dir.join("settings.json"), &cfg)?;
+        if read(t3_dir)? != cfg {
+            return Err("回读不一致，请核对 T3 配置。".into());
+        }
+    }
+    Ok((updated, skipped))
+}
+
+#[tauri::command]
+pub async fn vault_batch_set_route(
+    ids: Vec<String>,
+    route_key: String,
+    sync_t3: bool,
+    expected_revision: String,
+) -> Res<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = run_vault(json!({
+            "action": "batch_set_route",
+            "ids": ids,
+            "routeKey": route_key,
+            "expectedRevision": expected_revision,
+        }))?;
+        let updated_count = res["updatedIds"].as_array().map(|a| a.len()).unwrap_or(0);
+        let linked_t3_ids: Vec<String> = res["linkedT3"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v["t3InstanceId"].as_str().map(str::to_owned))
+            .collect();
+        let mut synced_t3 = 0usize;
+        let mut skipped_t3 = 0usize;
+        let mut warning = String::new();
+        if sync_t3 && !linked_t3_ids.is_empty() {
+            match home()
+                .and_then(|dir| update_t3_proxies_batch_in(&dir, &linked_t3_ids, &route_key))
+            {
+                Ok((ok, skip)) => {
+                    synced_t3 = ok;
+                    skipped_t3 = skip;
+                }
+                Err(e) => {
+                    warning = format!("账号库线路已更新，但同步 T3 失败：{e}");
+                }
+            }
+        }
+        Ok(json!({
+            "vault": res["vault"],
+            "updatedCount": updated_count,
+            "syncedT3": synced_t3,
+            "skippedT3": skipped_t3,
+            "warning": warning,
+        }))
+    })
+    .await
+    .map_err(|_| "批量更新线路中断")?
+}
+
+#[tauri::command]
+pub async fn vault_batch_sync_to_t3(ids: Vec<String>) -> Res<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if ids.is_empty() {
+            return Err("请至少选择一个账号".into());
+        }
+        let t3_dir = home()?;
+        // Fail fast if T3 is currently running before looping
+        drop(acquire_t3_lock(&t3_dir)?);
+        let profiles_root = default_codex_profiles_root()?;
+        let mut synced_count = 0usize;
+        let mut failed: Vec<Value> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        for id in ids {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let cred = match run_vault(json!({"action": "get_credential", "id": id})) {
+                Ok(c) => c,
+                Err(e) => {
+                    failed.push(json!({"id": id, "error": e}));
+                    continue;
+                }
+            };
+            let driver = cred["driver"].as_str().unwrap_or("");
+            let name = cred["name"].as_str().unwrap_or(&id);
+            let route_key = cred["routeKey"].as_str().unwrap_or("");
+            let credential = cred["credential"].as_str().unwrap_or("");
+            let existing_link = cred["t3InstanceId"].as_str().unwrap_or("");
+            let instance_id = if !existing_link.is_empty() {
+                existing_link.to_owned()
+            } else {
+                id.clone()
+            };
+            match sync_instance_to_t3_in(
+                &t3_dir,
+                &profiles_root,
+                &instance_id,
+                driver,
+                name,
+                route_key,
+                credential,
+            ) {
+                Ok(_) => {
+                    let _ = run_vault(json!({
+                        "action": "set_t3_link",
+                        "id": id,
+                        "t3InstanceId": instance_id,
+                    }));
+                    synced_count += 1;
+                }
+                Err(e) => {
+                    failed.push(json!({"id": name, "error": e}));
+                }
+            }
+        }
+        if synced_count == 0 {
+            let first_err = failed
+                .first()
+                .and_then(|f| f["error"].as_str())
+                .unwrap_or("批量同步到 T3 失败");
+            return Err(first_err.into());
+        }
+        let vault = run_vault(json!({"action": "list"}))?;
+        Ok(json!({
+            "vault": vault,
+            "syncedCount": synced_count,
+            "failed": failed,
+        }))
+    })
+    .await
+    .map_err(|_| "批量同步到 T3 中断")?
+}
+
+#[tauri::command]
+pub async fn vault_batch_delete(
+    ids: Vec<String>,
+    mode: String,
+    remove_from_t3: bool,
+    expected_revision: String,
+) -> Res<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if ids.is_empty() {
+            return Err("请至少选择一个账号".into());
+        }
+        let t3_only = mode == "t3_only";
+        if !t3_only && mode != "delete" {
+            return Err("无效的批量删除模式".into());
+        }
+        let list = run_vault(json!({"action": "list"}))?;
+        let current_rev = list["revision"].as_str().unwrap_or("");
+        if !expected_revision.is_empty() && expected_revision != current_rev {
+            return Err("账号库已变化，请刷新后重试".into());
+        }
+
+        let mut id_set = std::collections::HashSet::new();
+        let mut unique_ids = Vec::new();
+        for id in ids {
+            let trimmed = id.trim().to_owned();
+            if !trimmed.is_empty() && id_set.insert(trimmed.clone()) {
+                unique_ids.push(trimmed);
+            }
+        }
+
+        let mut t3_targets: Vec<(String, String)> = Vec::new();
+        let mut skipped_default = 0usize;
+        let mut skipped_not_in_t3 = 0usize;
+        if let Some(accounts) = list["accounts"].as_array() {
+            for acc in accounts {
+                let acc_id = acc["id"].as_str().unwrap_or("");
+                if !id_set.contains(acc_id) {
+                    continue;
+                }
+                let t3_id = acc["t3InstanceId"].as_str().unwrap_or("");
+                if t3_id.is_empty() {
+                    skipped_not_in_t3 += 1;
+                } else if is_default_slot(t3_id) {
+                    skipped_default += 1;
+                } else {
+                    t3_targets.push((acc_id.to_owned(), t3_id.to_owned()));
+                }
+            }
+        }
+
+        let mut removed_t3 = 0usize;
+        let mut warning = String::new();
+        if (t3_only || remove_from_t3) && !t3_targets.is_empty() {
+            let t3_dir = home()?;
+            drop(acquire_t3_lock(&t3_dir)?);
+            let mut errs = Vec::new();
+            for (acc_id, t3_id) in &t3_targets {
+                match remove_instance_from_t3_in(&t3_dir, t3_id) {
+                    Ok(()) => {
+                        removed_t3 += 1;
+                        if t3_only {
+                            let _ = run_vault(json!({
+                                "action": "set_t3_link",
+                                "id": acc_id,
+                                "t3InstanceId": "",
+                            }));
+                        }
+                    }
+                    Err(e) => {
+                        errs.push(format!("{t3_id}：{e}"));
+                    }
+                }
+            }
+            if !errs.is_empty() {
+                warning = format!("部分 T3 实例未移除：{}", errs.join("；"));
+            }
+        }
+
+        if t3_only {
+            if removed_t3 == 0 && !warning.is_empty() {
+                return Err(warning);
+            }
+            let vault = run_vault(json!({"action": "list"}))?;
+            return Ok(json!({
+                "vault": vault,
+                "deletedCount": 0,
+                "removedT3": removed_t3,
+                "skippedDefault": skipped_default,
+                "skippedNotInT3": skipped_not_in_t3,
+                "warning": warning,
+            }));
+        }
+
+        let del_res = run_vault(json!({
+            "action": "batch_delete",
+            "ids": unique_ids,
+            "expectedRevision": expected_revision,
+        }))?;
+        let deleted_count = del_res["deletedIds"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0);
+        Ok(json!({
+            "vault": del_res["vault"],
+            "deletedCount": deleted_count,
+            "removedT3": removed_t3,
+            "skippedDefault": skipped_default,
+            "skippedNotInT3": skipped_not_in_t3,
+            "warning": warning,
+        }))
+    })
+    .await
+    .map_err(|_| "批量删除中断")?
+}
+
 #[tauri::command]
 pub async fn vault_undo_t3() -> Res<String> {
     tauri::async_runtime::spawn_blocking(|| {
@@ -961,6 +1297,24 @@ pub async fn vault_pick_file(
     })
     .await
     .map_err(|_| "打开文件选择器中断")?
+}
+
+#[tauri::command]
+pub async fn vault_pick_files(filter: Option<String>) -> Res<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = run_vault(json!({
+            "action": "pick_files",
+            "filter": filter,
+        }))?;
+        Ok(res["paths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect())
+    })
+    .await
+    .map_err(|_| "打开多选文件选择器中断")?
 }
 
 #[tauri::command]
@@ -1309,5 +1663,46 @@ mod tests {
         assert!(seeded["auth"].get("email").is_none());
         assert!(seeded.get("message").is_none());
         assert!(seeded.get("usageLimits").is_none());
+    }
+
+    #[test]
+    fn batch_update_t3_proxies_sets_and_clears_while_skipping_protected() {
+        let d = tempfile::tempdir().unwrap();
+        let t3_dir = d.path().join("userdata");
+        fs::create_dir_all(&t3_dir).unwrap();
+        let initial = json!({
+            "providerInstances": {
+                "c1": {"driver": "codex", "displayName": "C1", "enabled": true, "environment": [{"name": "CUSTOM_VAR", "value": "1", "sensitive": false}]},
+                "c2": {"driver": "codex", "displayName": "C2", "enabled": true, "environment": [{"name": "HTTPS_PROXY", "value": "http://user:pass@1.2.3.4:8080", "sensitive": true}]}
+            }
+        });
+        write_json(&t3_dir, &t3_dir.join("settings.json"), &initial).unwrap();
+
+        let (updated, skipped) = update_t3_proxies_batch_in(
+            &t3_dir,
+            &["c1".into(), "c2".into(), "missing".into()],
+            "extra-18084",
+        )
+        .unwrap();
+        assert_eq!(updated, 1);
+        assert_eq!(skipped, 2);
+        let cfg1 = read(&t3_dir).unwrap();
+        let c1_env = cfg1["providerInstances"]["c1"]["environment"]
+            .as_array()
+            .unwrap();
+        assert!(c1_env.iter().any(|e| e["name"] == "CUSTOM_VAR"));
+        assert!(c1_env
+            .iter()
+            .any(|e| e["name"] == "HTTPS_PROXY" && e["value"] == "http://127.0.0.1:18084"));
+
+        // Clearing route_key removes proxy keys while preserving CUSTOM_VAR
+        let (updated2, _) = update_t3_proxies_batch_in(&t3_dir, &["c1".into()], "").unwrap();
+        assert_eq!(updated2, 1);
+        let cfg2 = read(&t3_dir).unwrap();
+        let c1_env2 = cfg2["providerInstances"]["c1"]["environment"]
+            .as_array()
+            .unwrap();
+        assert!(c1_env2.iter().any(|e| e["name"] == "CUSTOM_VAR"));
+        assert!(!c1_env2.iter().any(proxy_key));
     }
 }

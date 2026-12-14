@@ -69,6 +69,47 @@ with sync_playwright() as pw:
    vaultEvents.push('addfile:'+args.name);
    return vaultPayload();
  }
+ if(cmd==='vault_import_credential_files'){
+   args.filePaths.forEach((fp,i)=>{
+     vaultAccounts.push({id:'batch_'+i,driver:args.driver,name:'批量导入 '+(i+1),routeKey:args.routeKey||'',t3InstanceId:'',hint:'ba***@ex***.com',identity:'batch:'+i,fingerprint:'fpb'+i,createdAt:2,updatedAt:2,localActive:false});
+   });
+   vaultEvents.push('addfiles:'+args.filePaths.length);
+   return {...vaultPayload(),importedIds:args.filePaths.map((_,i)=>'batch_'+i),fileCount:args.filePaths.length,skippedCount:0,failedFiles:[]};
+ }
+ if(cmd==='vault_pick_files')return ['C:\\temp\\cpa1.json','C:\\temp\\cpa2.json'];
+ if(cmd==='vault_batch_set_route'){
+   let updated=0, syncedT3=0;
+   for(const a of vaultAccounts){
+     if(args.ids.includes(a.id)){
+       a.routeKey=args.routeKey;
+       updated++;
+       if(args.syncT3 && a.t3InstanceId) syncedT3++;
+     }
+   }
+   vaultEvents.push('broute:'+args.routeKey+':'+updated+':'+syncedT3);
+   return {vault:vaultPayload(),updatedCount:updated,syncedT3,skippedT3:0,warning:''};
+ }
+ if(cmd==='vault_batch_sync_to_t3'){
+   let synced=0;
+   for(const a of vaultAccounts){
+     if(args.ids.includes(a.id)){
+       a.t3InstanceId=a.t3InstanceId||a.id;
+       synced++;
+     }
+   }
+   vaultEvents.push('bsync:'+synced);
+   return {vault:vaultPayload(),syncedCount:synced,failed:[]};
+ }
+ if(cmd==='vault_batch_delete'){
+   let deleted=0;
+   if(args.mode==='delete'){
+     for(let i=vaultAccounts.length-1;i>=0;i--){
+       if(args.ids.includes(vaultAccounts[i].id)){ vaultAccounts.splice(i,1); deleted++; }
+     }
+   }
+   vaultEvents.push('bdel:'+args.mode+':'+deleted);
+   return {vault:vaultPayload(),deletedCount:deleted,removedT3:0,skippedDefault:0,warning:''};
+ }
  if(cmd==='vault_export_bundle'){
    vaultEvents.push('export:'+args.includeRoutes+':'+args.accountIds.length);
    return {path:args.outputPath,accountCount:args.accountIds.length,routeCount:args.includeRoutes?2:0,disabledT3Count:0};
@@ -315,13 +356,40 @@ with sync_playwright() as pw:
     L(".dialog").get_by_role("button", name="仅从 T3 移除", exact=True).click()
     L(".dialog").wait_for(state="hidden")
     assert p.evaluate("vaultEvents.includes('rmt3:codex_studio')")
-    # Add account via credential file
+    # Add account via credential file (single + multi-file)
     L(".vault-banner").get_by_role("button", name="新增账号", exact=True).click()
     L(".dialog").get_by_role("button", name="导入凭据文件", exact=True).click()
     L(".dialog input").nth(0).fill("测试导入号")
     L(".dialog input").nth(1).fill("C:\\temp\\auth.json")
     L(".dialog").get_by_role("button", name="验证并入库", exact=True).click()
     L(".dialog").wait_for(state="hidden")
+    assert L(".vault-list article").count() == 4
+    # Multi-file batch import via browse dialog
+    L(".vault-banner").get_by_role("button", name="新增账号", exact=True).click()
+    L(".dialog").get_by_role("button", name="导入凭据文件", exact=True).click()
+    L(".dialog").get_by_role("button", name="浏览（可多选）", exact=True).click()
+    assert "已选 2 个文件" in L(".dialog input").nth(1).input_value()
+    L(".dialog").get_by_role("button", name="验证并入库", exact=True).click()
+    L(".dialog").wait_for(state="hidden")
+    assert p.evaluate("vaultEvents.includes('addfiles:2')")
+    assert L(".vault-list article").count() == 6
+    # Batch select all -> batch set route -> batch delete the 2 newly added batch accounts
+    L(".vault-list .titles input[type=checkbox]").click()
+    L(".vault-batch-bar").wait_for()
+    assert "已选 6 个账号" in L(".vault-batch-bar").inner_text()
+    L(".vault-batch-bar").get_by_role("button", name="批量设线路", exact=True).click()
+    L(".dialog select").select_option("codex")
+    L(".dialog").get_by_role("button", name="应用到所选账号", exact=True).click()
+    L(".dialog").wait_for(state="hidden")
+    assert p.evaluate("vaultEvents.some(e=>e.startsWith('broute:codex:6:'))")
+    # Select the 2 batch-imported rows and batch delete them
+    L(".vault-list article").nth(4).locator("input[type=checkbox]").click()
+    L(".vault-list article").nth(5).locator("input[type=checkbox]").click()
+    assert "已选 2 个账号" in L(".vault-batch-bar").inner_text()
+    L(".vault-batch-bar").get_by_role("button", name="批量删除", exact=True).click()
+    L(".dialog").get_by_role("button", name="彻底删除 (2)", exact=True).click()
+    L(".dialog").wait_for(state="hidden")
+    assert p.evaluate("vaultEvents.includes('bdel:delete:2')")
     assert L(".vault-list article").count() == 4
     # Export bundle with optional route config toggled on
     L(".vault-banner").get_by_role("button", name="导出", exact=True).click()

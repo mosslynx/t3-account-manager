@@ -6,7 +6,10 @@ use crate::{
         allowed_route_port, atomic_write_bytes, is_global_ipv4, load_routes_map_in,
         ordered_route_keys, parse_route_entry, save_routes_map_in, stop_bridge_in,
     },
-    win32::{cred_read_utf8, cred_write_utf8, dpapi_protect, dpapi_unprotect, pick_file_dialog},
+    win32::{
+        cred_read_utf8, cred_write_utf8, dpapi_protect, dpapi_unprotect, pick_file_dialog,
+        pick_files_dialog,
+    },
 };
 use aes_gcm::{
     aead::{rand_core::RngCore, Aead, KeyInit, OsRng, Payload},
@@ -320,6 +323,23 @@ fn detect_entry_driver(obj: &Map<String, Value>) -> Option<Result<&'static str, 
         if let Some(res) = classify(kind, true) {
             return Some(res);
         }
+    }
+    let sub_creds = obj.get("credentials").and_then(Value::as_object);
+    let src = sub_creds.unwrap_or(obj);
+    if obj.get("tokens").is_some_and(Value::is_object)
+        || non_empty_str(obj, "OPENAI_API_KEY").is_some()
+        || non_empty_str(src, "chatgpt_account_id").is_some()
+        || non_empty_str(obj, "chatgpt_account_id").is_some()
+    {
+        return Some(Ok("codex"));
+    }
+    if non_empty_str(obj, "auth_method").is_some()
+        || non_empty_str(obj, "id_token_email").is_some()
+        || obj.get("token").is_some_and(Value::is_object)
+        || non_empty_str(src, "refresh_token").is_some_and(|s| s.starts_with("1//"))
+        || non_empty_str(obj, "refresh_token").is_some_and(|s| s.starts_with("1//"))
+    {
+        return Some(Ok("antigravity"));
     }
     None
 }
@@ -874,26 +894,20 @@ fn action_upsert(ctx: &VaultContext, req: &Value) -> Res<Value> {
     Ok(state)
 }
 
-fn action_import_credential_text(ctx: &VaultContext, req: &Value) -> Res<Value> {
-    let driver = req["driver"].as_str().unwrap_or("");
-    if !matches!(driver, "codex" | "antigravity") {
-        return Err("请选择 Codex 或 Antigravity".into());
-    }
-    let content = req["content"]
-        .as_str()
-        .unwrap_or("")
-        .trim_start_matches('\u{feff}')
-        .trim();
+fn import_credential_text_into_doc(
+    doc: &mut VaultDoc,
+    driver: &str,
+    route_key: &str,
+    custom_name: &str,
+    raw_content: &str,
+    now: u64,
+) -> Res<(Vec<String>, usize)> {
+    let content = raw_content.trim_start_matches('\u{feff}').trim();
     if content.is_empty() {
         return Err("凭据文件内容为空".into());
     }
     let parsed_top: Value =
         serde_json::from_str(content).map_err(|_| "凭据文件不是有效的 JSON 格式")?;
-    let route_key = req["routeKey"].as_str().unwrap_or("").trim();
-    if !route_key.is_empty() && allowed_route_port(route_key).is_none() {
-        return Err("无效的静态线路标识".into());
-    }
-    let custom_name = req["name"].as_str().unwrap_or("").trim();
 
     let (items, is_sub2api_bundle): (Vec<Value>, bool) = match parsed_top {
         Value::Array(arr) => {
@@ -915,10 +929,8 @@ fn action_import_credential_text(ctx: &VaultContext, req: &Value) -> Res<Value> 
         _ => return Err("不支持的凭据 JSON 结构".into()),
     };
 
-    let mut doc = ctx.load_doc()?;
     let mut imported_ids = Vec::new();
     let mut skipped_count = 0usize;
-    let now = now_secs();
 
     for (idx, entry) in items.iter().enumerate() {
         let Some(entry_obj) = entry.as_object() else {
@@ -1031,11 +1043,114 @@ fn action_import_credential_text(ctx: &VaultContext, req: &Value) -> Res<Value> 
     if imported_ids.is_empty() {
         return Err("文件中未找到可导入的 Codex 或 Antigravity 账号".into());
     }
+    Ok((imported_ids, skipped_count))
+}
+
+fn action_import_credential_text(ctx: &VaultContext, req: &Value) -> Res<Value> {
+    let driver = req["driver"].as_str().unwrap_or("");
+    if !matches!(driver, "codex" | "antigravity") {
+        return Err("请选择 Codex 或 Antigravity".into());
+    }
+    let route_key = req["routeKey"].as_str().unwrap_or("").trim();
+    if !route_key.is_empty() && allowed_route_port(route_key).is_none() {
+        return Err("无效的静态线路标识".into());
+    }
+    let custom_name = req["name"].as_str().unwrap_or("").trim();
+    let raw_content = req["content"].as_str().unwrap_or("");
+
+    let mut doc = ctx.load_doc()?;
+    let (imported_ids, skipped_count) = import_credential_text_into_doc(
+        &mut doc,
+        driver,
+        route_key,
+        custom_name,
+        raw_content,
+        now_secs(),
+    )?;
 
     ctx.save_doc(&doc)?;
     let mut state = public_state(ctx, &doc);
     state["importedIds"] = json!(imported_ids);
     state["skippedCount"] = json!(skipped_count);
+    Ok(state)
+}
+
+fn action_import_credential_batch(ctx: &VaultContext, req: &Value) -> Res<Value> {
+    let driver = req["driver"].as_str().unwrap_or("");
+    if !matches!(driver, "codex" | "antigravity") {
+        return Err("请选择 Codex 或 Antigravity".into());
+    }
+    let route_key = req["routeKey"].as_str().unwrap_or("").trim();
+    if !route_key.is_empty() && allowed_route_port(route_key).is_none() {
+        return Err("无效的静态线路标识".into());
+    }
+    let Some(files) = req["files"].as_array() else {
+        return Err("未提供要导入的文件列表".into());
+    };
+    if files.is_empty() {
+        return Err("请至少选择一个凭据文件".into());
+    }
+    let custom_name = if files.len() == 1 {
+        req["name"].as_str().unwrap_or("").trim()
+    } else {
+        ""
+    };
+
+    let mut doc = ctx.load_doc()?;
+    let now = now_secs();
+    let mut imported_ids = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut skipped_count = 0usize;
+    let mut failed_files = Vec::new();
+
+    for (idx, item) in files.iter().enumerate() {
+        let label = item["file"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("文件 #{}", idx + 1));
+        if let Some(read_err) = item["readError"].as_str().filter(|s| !s.is_empty()) {
+            failed_files.push(json!({"file": label, "error": read_err}));
+            continue;
+        }
+        let content = item["content"].as_str().unwrap_or("");
+        match import_credential_text_into_doc(
+            &mut doc,
+            driver,
+            route_key,
+            custom_name,
+            content,
+            now,
+        ) {
+            Ok((ids, skipped)) => {
+                skipped_count += skipped;
+                for id in ids {
+                    if seen_ids.insert(id.clone()) {
+                        imported_ids.push(id);
+                    }
+                }
+            }
+            Err(err) => {
+                failed_files.push(json!({"file": label, "error": err}));
+            }
+        }
+    }
+
+    if imported_ids.is_empty() {
+        let detail = failed_files
+            .first()
+            .and_then(|f| Some(format!("{}：{}", f["file"].as_str()?, f["error"].as_str()?)))
+            .unwrap_or_else(|| "所选文件中未找到可导入的 Codex 或 Antigravity 账号".into());
+        return Err(detail);
+    }
+
+    ctx.save_doc(&doc)?;
+    let mut state = public_state(ctx, &doc);
+    state["importedIds"] = json!(imported_ids);
+    state["fileCount"] = json!(files.len());
+    state["skippedCount"] = json!(skipped_count);
+    state["failedFiles"] = json!(failed_files);
     Ok(state)
 }
 
@@ -1081,6 +1196,89 @@ fn action_delete(ctx: &VaultContext, req: &Value) -> Res<Value> {
     }
     ctx.save_doc(&doc)?;
     Ok(public_state(ctx, &doc))
+}
+
+fn action_batch_set_route(ctx: &VaultContext, req: &Value) -> Res<Value> {
+    check_revision(ctx, req)?;
+    let route_key = req["routeKey"].as_str().unwrap_or("").trim();
+    if !route_key.is_empty() && allowed_route_port(route_key).is_none() {
+        return Err("无效的静态线路标识".into());
+    }
+    let ids: Vec<String> = req["ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::trim))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if ids.is_empty() {
+        return Err("请至少选择一个账号".into());
+    }
+    let mut doc = ctx.load_doc()?;
+    let now = now_secs();
+    let mut updated_ids = Vec::new();
+    let mut linked_t3 = Vec::new();
+    let mut seen = HashSet::new();
+    for id in ids {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if let Some(acc) = doc.accounts.get_mut(&id) {
+            acc.route_key = route_key.to_owned();
+            acc.updated_at = now;
+            if !acc.t3_instance_id.is_empty() {
+                linked_t3.push(json!({
+                    "id": acc.id,
+                    "t3InstanceId": acc.t3_instance_id,
+                }));
+            }
+            updated_ids.push(id);
+        }
+    }
+    if updated_ids.is_empty() {
+        return Err("所选账号已不存在，请刷新".into());
+    }
+    ctx.save_doc(&doc)?;
+    Ok(json!({
+        "updatedIds": updated_ids,
+        "linkedT3": linked_t3,
+        "vault": public_state(ctx, &doc),
+    }))
+}
+
+fn action_batch_delete(ctx: &VaultContext, req: &Value) -> Res<Value> {
+    check_revision(ctx, req)?;
+    let ids: Vec<String> = req["ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::trim))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if ids.is_empty() {
+        return Err("请至少选择一个账号".into());
+    }
+    let mut doc = ctx.load_doc()?;
+    let mut deleted_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for id in ids {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if doc.accounts.remove(&id).is_some() {
+            deleted_ids.push(id);
+        }
+    }
+    if deleted_ids.is_empty() {
+        return Err("所选账号已不存在，请刷新".into());
+    }
+    ctx.save_doc(&doc)?;
+    Ok(json!({
+        "deletedIds": deleted_ids,
+        "vault": public_state(ctx, &doc),
+    }))
 }
 
 fn action_get_credential(ctx: &VaultContext, req: &Value) -> Res<Value> {
@@ -1737,13 +1935,23 @@ pub fn manage_with(ctx: &VaultContext, req: &Value) -> Res<Value> {
         let path = pick_file_dialog(save, default_name, filter)?;
         return Ok(json!({"path": path}));
     }
+    if action == "pick_files" {
+        let filter = req["filter"]
+            .as_str()
+            .unwrap_or("凭据文件 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0");
+        let paths = pick_files_dialog(filter)?;
+        return Ok(json!({"paths": paths}));
+    }
     let _lock = ctx.lock_vault()?;
     match action {
         "list" => Ok(public_state(ctx, &ctx.load_doc()?)),
         "upsert" => action_upsert(ctx, req),
         "import_credential_text" => action_import_credential_text(ctx, req),
+        "import_credential_batch" => action_import_credential_batch(ctx, req),
         "set_t3_link" => action_set_t3_link(ctx, req),
         "delete" => action_delete(ctx, req),
+        "batch_set_route" => action_batch_set_route(ctx, req),
+        "batch_delete" => action_batch_delete(ctx, req),
         "get_credential" => action_get_credential(ctx, req),
         "capture_local" => action_capture_local(ctx, req),
         "switch_cli" => action_switch_cli(ctx, req),
@@ -2103,5 +2311,123 @@ mod tests {
             }),
         );
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn batch_import_multiple_files_dedups_and_tolerates_bad_file() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(d.path());
+
+        let f1 = json!({
+            "type": "codex",
+            "email": "one@icloud.com",
+            "account_id": "acct-1",
+            "access_token": "tok-1",
+            "refresh_token": "ref-1"
+        })
+        .to_string();
+        let f2 = json!({
+            "type": "codex",
+            "email": "two@icloud.com",
+            "account_id": "acct-2",
+            "access_token": "tok-2",
+            "refresh_token": "ref-2"
+        })
+        .to_string();
+        let f3_dup = json!({
+            "accounts": [{
+                "name": "one@icloud.com",
+                "platform": "openai",
+                "type": "oauth",
+                "credentials": {
+                    "access_token": "tok-1-newer",
+                    "refresh_token": "ref-1",
+                    "chatgpt_account_id": "acct-1",
+                    "email": "one@icloud.com"
+                }
+            }]
+        })
+        .to_string();
+        let f4_agy = json!([
+            {"email": "a1@gmail.com", "refresh_token": "1//ref-a1"},
+            {"email": "a2@gmail.com", "refresh_token": "1//ref-a2"}
+        ])
+        .to_string();
+
+        let res = manage_with(
+            &ctx,
+            &json!({
+                "action": "import_credential_batch",
+                "driver": "codex",
+                "name": "ignored-in-multi",
+                "routeKey": "codex",
+                "files": [
+                    {"file": "cpa1.json", "content": f1},
+                    {"file": "cpa2.json", "content": f2},
+                    {"file": "sub2_dup.json", "content": f3_dup},
+                    {"file": "agy_list.json", "content": f4_agy},
+                    {"file": "broken.json", "content": "{not json"}
+                ]
+            }),
+        )
+        .unwrap();
+
+        // 4 unique accounts across 4 valid files (one@icloud.com deduped), 1 broken file reported
+        assert_eq!(res["importedIds"].as_array().unwrap().len(), 4);
+        assert_eq!(res["accounts"].as_array().unwrap().len(), 4);
+        assert_eq!(res["fileCount"], 5);
+        assert_eq!(res["failedFiles"].as_array().unwrap().len(), 1);
+        assert_eq!(res["failedFiles"][0]["file"], "broken.json");
+
+        // Verify batch_set_route and batch_delete atomicity & revision check
+        let rev = res["revision"].as_str().unwrap().to_owned();
+        let all_ids: Vec<String> = res["importedIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        let b_route = manage_with(
+            &ctx,
+            &json!({
+                "action": "batch_set_route",
+                "ids": [&all_ids[0], &all_ids[1]],
+                "routeKey": "extra-18084",
+                "expectedRevision": rev
+            }),
+        )
+        .unwrap();
+        assert_eq!(b_route["updatedIds"].as_array().unwrap().len(), 2);
+        let rev2 = b_route["vault"]["revision"].as_str().unwrap().to_owned();
+        let changed = b_route["vault"]["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["routeKey"] == "extra-18084")
+            .count();
+        assert_eq!(changed, 2);
+
+        // Stale revision must be rejected
+        assert!(manage_with(
+            &ctx,
+            &json!({
+                "action": "batch_delete",
+                "ids": [&all_ids[0]],
+                "expectedRevision": rev
+            })
+        )
+        .is_err());
+
+        let b_del = manage_with(
+            &ctx,
+            &json!({
+                "action": "batch_delete",
+                "ids": [&all_ids[0], &all_ids[1]],
+                "expectedRevision": rev2
+            }),
+        )
+        .unwrap();
+        assert_eq!(b_del["deletedIds"].as_array().unwrap().len(), 2);
+        assert_eq!(b_del["vault"]["accounts"].as_array().unwrap().len(), 2);
     }
 }

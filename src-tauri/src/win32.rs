@@ -27,8 +27,8 @@ use windows_sys::Win32::{
         },
     },
     UI::Controls::Dialogs::{
-        GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
-        OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+        OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     },
 };
 
@@ -193,6 +193,58 @@ pub fn pick_file_dialog(save: bool, default_name: &str, filter: &str) -> Res<Opt
     Ok(Some(String::from_utf16_lossy(&file_buf[..len])))
 }
 
+fn parse_multi_file_buf(buf: &[u16]) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    while start < buf.len() {
+        let Some(rel) = buf[start..].iter().position(|&c| c == 0) else {
+            break;
+        };
+        if rel == 0 {
+            break;
+        }
+        parts.push(String::from_utf16_lossy(&buf[start..start + rel]));
+        start += rel + 1;
+    }
+    match parts.len() {
+        0 => Vec::new(),
+        1 => parts,
+        _ => {
+            let dir = PathBuf::from(&parts[0]);
+            parts[1..]
+                .iter()
+                .map(|name| dir.join(name).to_string_lossy().into_owned())
+                .collect()
+        }
+    }
+}
+
+pub fn pick_files_dialog(filter: &str) -> Res<Vec<String>> {
+    let mut filter_w: Vec<u16> = OsStr::new(filter).encode_wide().collect();
+    if !filter_w.ends_with(&[0]) {
+        filter_w.push(0);
+    }
+    filter_w.push(0);
+
+    let mut file_buf = vec![0u16; 131072];
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter_w.as_ptr();
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.Flags = OFN_ALLOWMULTISELECT
+        | OFN_EXPLORER
+        | OFN_FILEMUSTEXIST
+        | OFN_PATHMUSTEXIST
+        | OFN_NOCHANGEDIR;
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == FALSE {
+        return Ok(Vec::new());
+    }
+    Ok(parse_multi_file_buf(&file_buf))
+}
+
 pub fn process_exe_path(pid: u32) -> Option<PathBuf> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
     if handle.is_null() {
@@ -287,5 +339,31 @@ mod tests {
         let pid = std::process::id();
         let current = std::env::current_exe().unwrap();
         assert!(is_pid_matching_exe(pid, &current));
+    }
+
+    #[test]
+    fn parse_multi_file_buf_handles_single_and_multiple_files() {
+        let encode = |items: &[&str]| -> Vec<u16> {
+            let mut out = Vec::new();
+            for s in items {
+                out.extend(OsStr::new(s).encode_wide());
+                out.push(0);
+            }
+            out.push(0);
+            out
+        };
+        assert!(parse_multi_file_buf(&[0, 0]).is_empty());
+        assert_eq!(
+            parse_multi_file_buf(&encode(&[r"C:\creds\one.json"])),
+            vec![r"C:\creds\one.json".to_owned()]
+        );
+        assert_eq!(
+            parse_multi_file_buf(&encode(&[r"E:\creds", "a.json", "b.json"])),
+            vec![r"E:\creds\a.json".to_owned(), r"E:\creds\b.json".to_owned()]
+        );
+        assert_eq!(
+            parse_multi_file_buf(&encode(&[r"C:\", "root.json", "two.json"])),
+            vec![r"C:\root.json".to_owned(), r"C:\two.json".to_owned()]
+        );
     }
 }

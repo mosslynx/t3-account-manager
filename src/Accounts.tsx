@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -7,6 +7,7 @@ import {
   Download,
   FolderOpen,
   KeyRound,
+  Network,
   Pencil,
   Plus,
   RefreshCw,
@@ -109,10 +110,21 @@ export function AccountsPanel({
   const [editTarget, setEditTarget] = useState<VaultAccount | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<VaultAccount | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
+  const [exportPresetIds, setExportPresetIds] = useState<string[] | undefined>(
+    undefined,
+  );
   const [importOpen, setImportOpen] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [lastClickedId, setLastClickedId] = useState<string | null>(null);
+  const [batchRouteOpen, setBatchRouteOpen] = useState(false);
+  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
+  const selectAllRef = useRef<HTMLInputElement>(null);
 
   const disabled = busy || working;
   const accounts = vault?.accounts ?? [];
+  const accountIdSet = new Set(accounts.map((a) => a.id));
+  const activeSelectedIds = selectedIds.filter((id) => accountIdSet.has(id));
+  const activeSelectedSet = new Set(activeSelectedIds);
 
   function setModal(setter: () => void, open: boolean) {
     setter();
@@ -156,6 +168,59 @@ export function AccountsPanel({
         .toLowerCase()
         .includes(query.trim().toLowerCase()),
   );
+
+  const filteredIds = filtered.map((a) => a.id);
+  const selectedInFilteredCount = filteredIds.filter((id) =>
+    activeSelectedSet.has(id),
+  ).length;
+  const allFilteredSelected =
+    filteredIds.length > 0 && selectedInFilteredCount === filteredIds.length;
+  const someFilteredSelected =
+    selectedInFilteredCount > 0 && !allFilteredSelected;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someFilteredSelected;
+    }
+  }, [someFilteredSelected]);
+
+  function toggleSelectAllFiltered() {
+    if (!filteredIds.length) return;
+    setSelectedIds((prev) => {
+      const next = new Set(prev.filter((id) => accountIdSet.has(id)));
+      if (allFilteredSelected) {
+        filteredIds.forEach((id) => next.delete(id));
+      } else {
+        filteredIds.forEach((id) => next.add(id));
+      }
+      return Array.from(next);
+    });
+  }
+
+  function toggleSelectOne(id: string, shiftKey: boolean) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev.filter((x) => accountIdSet.has(x)));
+      const willSelect = !next.has(id);
+      if (shiftKey && lastClickedId) {
+        const a = filteredIds.indexOf(lastClickedId);
+        const b = filteredIds.indexOf(id);
+        if (a >= 0 && b >= 0) {
+          const [start, end] = a < b ? [a, b] : [b, a];
+          for (let i = start; i <= end; i++) {
+            if (willSelect) next.add(filteredIds[i]);
+            else next.delete(filteredIds[i]);
+          }
+          return Array.from(next);
+        }
+      }
+      if (willSelect) next.add(id);
+      else next.delete(id);
+      return Array.from(next);
+    });
+    setLastClickedId(id);
+  }
+
+  const selectedAccounts = accounts.filter((a) => activeSelectedSet.has(a.id));
 
   const cliSummary = (driver: "codex" | "antigravity") => {
     const info = vault?.localCli?.[driver];
@@ -215,7 +280,10 @@ export function AccountsPanel({
             </button>
             <button
               disabled={disabled || accounts.length === 0}
-              onClick={() => setModal(() => setExportOpen(true), true)}
+              onClick={() => {
+                setExportPresetIds(undefined);
+                setModal(() => setExportOpen(true), true);
+              }}
             >
               <Upload />
               导出
@@ -281,8 +349,90 @@ export function AccountsPanel({
         </label>
       </div>
 
+      {activeSelectedIds.length > 0 && (
+        <div className="vault-batch-bar" role="region" aria-label="批量操作">
+          <div className="vault-batch-info">
+            <Check size={15} />
+            <strong>已选 {activeSelectedIds.length} 个账号</strong>
+            <button
+              type="button"
+              className="batch-clear"
+              disabled={disabled}
+              onClick={() => setSelectedIds([])}
+            >
+              取消选择
+            </button>
+          </div>
+          <div className="vault-batch-actions">
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => setModal(() => setBatchRouteOpen(true), true)}
+            >
+              <Network size={14} />
+              批量设线路
+            </button>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() =>
+                void run(async () => {
+                  const res = await invoke<{
+                    vault: VaultState;
+                    syncedCount: number;
+                    failed: { id: string; error: string }[];
+                  }>("vault_batch_sync_to_t3", { ids: activeSelectedIds });
+                  onVaultChange(res.vault);
+                  await onReloadAll();
+                  setSelectedIds([]);
+                  const failTip = res.failed.length
+                    ? `，${res.failed.length} 个未同步（${res.failed[0].error}）`
+                    : "";
+                  onNotify(
+                    `已批量同步 ${res.syncedCount} 个账号到 T3 Code${failTip}。启动 T3 后生效。`,
+                  );
+                })
+              }
+            >
+              <RefreshCw size={14} />
+              批量同步 T3
+            </button>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => {
+                setExportPresetIds(activeSelectedIds);
+                setModal(() => setExportOpen(true), true);
+              }}
+            >
+              <Upload size={14} />
+              批量导出
+            </button>
+            <button
+              type="button"
+              className="batch-danger"
+              disabled={disabled}
+              onClick={() => setModal(() => setBatchDeleteOpen(true), true)}
+            >
+              <Trash2 size={14} />
+              批量删除
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="panel directory vault-list">
         <div className="row titles">
+          <label className="row-check" title="全选 / 取消全选当前列表">
+            <input
+              ref={selectAllRef}
+              type="checkbox"
+              aria-label="全选当前列表"
+              disabled={disabled || filteredIds.length === 0}
+              checked={allFilteredSelected}
+              onChange={toggleSelectAllFiltered}
+            />
+          </label>
           <span>账号名称</span>
           <span>绑定线路</span>
           <span>部署状态</span>
@@ -293,8 +443,32 @@ export function AccountsPanel({
           const name = displayName(a, idx);
           const rt = routeInfo(a.routeKey);
           const inT3 = !!a.t3InstanceId && t3Ids.has(a.t3InstanceId);
+          const isSelected = activeSelectedSet.has(a.id);
           return (
-            <article key={a.id} className={"row " + a.driver}>
+            <article
+              key={a.id}
+              className={
+                "row " + a.driver + (isSelected ? " row-selected" : "")
+              }
+            >
+              <label
+                className="row-check"
+                onClick={(e) => {
+                  e.stopPropagation();
+                }}
+              >
+                <input
+                  type="checkbox"
+                  aria-label={"选择 " + name}
+                  disabled={disabled}
+                  checked={isSelected}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    toggleSelectOne(a.id, e.shiftKey);
+                  }}
+                  onChange={() => {}}
+                />
+              </label>
               <div className="identity">
                 <div className={"logo " + a.driver}>
                   {a.driver === "codex" ? (
@@ -491,13 +665,62 @@ export function AccountsPanel({
         createPortal(
           <ExportModal
             accounts={accounts}
+            initialSelectedIds={exportPresetIds}
             routes={routes}
             t3Ids={t3Ids}
             hidden={hidden}
             busy={disabled}
-            close={() => setModal(() => setExportOpen(false), false)}
-            onDone={async (msg) => {
+            close={() => {
+              setExportPresetIds(undefined);
               setModal(() => setExportOpen(false), false);
+            }}
+            onDone={async (msg) => {
+              setExportPresetIds(undefined);
+              setSelectedIds([]);
+              setModal(() => setExportOpen(false), false);
+              await onReloadAll();
+              onNotify(msg);
+            }}
+          />,
+          document.body,
+        )}
+
+      {batchRouteOpen &&
+        vault &&
+        activeSelectedIds.length > 0 &&
+        createPortal(
+          <BatchRouteModal
+            selectedAccounts={selectedAccounts}
+            routes={routes}
+            t3Ids={t3Ids}
+            revision={vault.revision}
+            busy={disabled}
+            close={() => setModal(() => setBatchRouteOpen(false), false)}
+            onDone={async (next, msg) => {
+              onVaultChange(next);
+              setSelectedIds([]);
+              setModal(() => setBatchRouteOpen(false), false);
+              await onReloadAll();
+              onNotify(msg);
+            }}
+          />,
+          document.body,
+        )}
+
+      {batchDeleteOpen &&
+        vault &&
+        activeSelectedIds.length > 0 &&
+        createPortal(
+          <BatchDeleteModal
+            selectedAccounts={selectedAccounts}
+            t3Ids={t3Ids}
+            revision={vault.revision}
+            busy={disabled}
+            close={() => setModal(() => setBatchDeleteOpen(false), false)}
+            onDone={async (next, msg) => {
+              onVaultChange(next);
+              setSelectedIds([]);
+              setModal(() => setBatchDeleteOpen(false), false);
               await onReloadAll();
               onNotify(msg);
             }}
@@ -539,20 +762,25 @@ function AddAccountModal({
   const [name, setName] = useState("");
   const [routeKey, setRouteKey] = useState("");
   const [filePath, setFilePath] = useState("");
+  const [filePaths, setFilePaths] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
-  async function pickFile() {
+  const multiSelected = filePaths.length > 1;
+  const baseName = (p: string) => p.split(/[\\/]/).pop() || p;
+
+  async function pickFiles() {
     try {
-      const picked = await invoke<string | null>("vault_pick_file", {
-        mode: "open",
-        defaultName: null,
+      const picked = await invoke<string[]>("vault_pick_files", {
         filter:
           driver === "codex"
             ? "凭据文件 (auth.json / sub2api / CPA)\0*.json\0所有文件 (*.*)\0*.*\0"
             : "AGY 凭据 (*.json; antigravity-oauth-token)\0*.json;*\0所有文件 (*.*)\0*.*\0",
       });
-      if (picked) setFilePath(picked);
+      if (picked && picked.length > 0) {
+        setFilePaths(picked);
+        setFilePath(picked.length === 1 ? picked[0] : "");
+      }
     } catch (e) {
       setError(String(e));
     }
@@ -561,6 +789,10 @@ function AddAccountModal({
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (submitting || busy) return;
+    if (mode === "file" && !multiSelected && !filePath.trim()) {
+      setError("请选择至少一个凭据文件");
+      return;
+    }
     setSubmitting(true);
     setError("");
     try {
@@ -571,14 +803,28 @@ function AddAccountModal({
               name: name.trim(),
               routeKey,
             })
-          : await invoke<
-              VaultState & { importedIds?: string[]; skippedCount?: number }
-            >("vault_import_credential_file", {
-              driver,
-              name: name.trim(),
-              routeKey,
-              filePath: filePath.trim(),
-            });
+          : multiSelected
+            ? await invoke<
+                VaultState & {
+                  importedIds?: string[];
+                  fileCount?: number;
+                  skippedCount?: number;
+                  failedFiles?: { file: string; error: string }[];
+                }
+              >("vault_import_credential_files", {
+                driver,
+                name: "",
+                routeKey,
+                filePaths,
+              })
+            : await invoke<
+                VaultState & { importedIds?: string[]; skippedCount?: number }
+              >("vault_import_credential_file", {
+                driver,
+                name: name.trim(),
+                routeKey,
+                filePath: filePath.trim(),
+              });
       const importedCount =
         "importedIds" in next && Array.isArray(next.importedIds)
           ? next.importedIds.length
@@ -587,10 +833,19 @@ function AddAccountModal({
         "skippedCount" in next && typeof next.skippedCount === "number"
           ? next.skippedCount
           : 0;
-      const importMsg =
-        importedCount > 1
-          ? `已批量导入 ${importedCount} 个账号并加密入库${skippedCount ? `（跳过 ${skippedCount} 个非 Codex/AGY 条目）` : ""}。`
-          : `已导入凭据并加密入库${name.trim() ? `「${name.trim()}」` : ""}${skippedCount ? `（跳过 ${skippedCount} 个非 Codex/AGY 条目）` : ""}。`;
+      const failedCount =
+        "failedFiles" in next && Array.isArray(next.failedFiles)
+          ? next.failedFiles.length
+          : 0;
+      const extras: string[] = [];
+      if (skippedCount) extras.push(`跳过 ${skippedCount} 个非 Codex/AGY 条目`);
+      if (failedCount) extras.push(`${failedCount} 个文件无法解析已跳过`);
+      const extraText = extras.length ? `（${extras.join("，")}）` : "";
+      const importMsg = multiSelected
+        ? `已从 ${filePaths.length} 个文件批量导入 ${importedCount} 个账号并加密入库${extraText}。`
+        : importedCount > 1
+          ? `已批量导入 ${importedCount} 个账号并加密入库${extraText}。`
+          : `已导入凭据并加密入库${name.trim() ? `「${name.trim()}」` : ""}${extraText}。`;
       await onDone(
         next,
         mode === "login"
@@ -658,13 +913,21 @@ function AddAccountModal({
             </select>
           </label>
           <label>
-            显示名称{mode === "file" ? "（可选，留空自动使用邮箱）" : ""}
+            显示名称
+            {mode === "file"
+              ? multiSelected
+                ? "（多文件导入自动读取各凭据邮箱/名称）"
+                : "（可选，留空自动使用邮箱）"
+              : ""}
             <input
-              value={name}
+              value={multiSelected ? "" : name}
               onChange={(e) => setName(e.target.value)}
+              disabled={mode === "file" && multiSelected}
               placeholder={
                 mode === "file"
-                  ? "留空则自动读取凭据中的邮箱"
+                  ? multiSelected
+                    ? "多文件批量导入将自动使用各文件中的名称或邮箱"
+                    : "留空则自动读取凭据中的邮箱"
                   : "例如：工作账号 · 01"
               }
               maxLength={80}
@@ -687,17 +950,39 @@ function AddAccountModal({
           </label>
           {mode === "file" && (
             <label>
-              凭据文件路径（支持原生 / sub2api / CPA 格式）
+              凭据文件路径（支持多选，原生 / sub2api / CPA / AGY 列表）
               <div className="file-row">
                 <input
-                  value={filePath}
-                  onChange={(e) => setFilePath(e.target.value)}
-                  placeholder="请选择凭据文件"
-                  required
+                  value={
+                    multiSelected
+                      ? `已选 ${filePaths.length} 个文件：${filePaths
+                          .slice(0, 3)
+                          .map(baseName)
+                          .join("、")}${filePaths.length > 3 ? " …" : ""}`
+                      : filePath
+                  }
+                  readOnly={multiSelected}
+                  onChange={(e) => {
+                    setFilePath(e.target.value);
+                    setFilePaths(e.target.value.trim() ? [e.target.value] : []);
+                  }}
+                  placeholder="请选择一个或多个凭据文件"
+                  required={!multiSelected}
                 />
-                <button type="button" onClick={() => void pickFile()}>
+                {multiSelected && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFilePaths([]);
+                      setFilePath("");
+                    }}
+                  >
+                    清空
+                  </button>
+                )}
+                <button type="button" onClick={() => void pickFiles()}>
                   <FolderOpen />
-                  浏览
+                  浏览（可多选）
                 </button>
               </div>
             </label>
@@ -705,7 +990,7 @@ function AddAccountModal({
           <p>
             {mode === "login"
               ? "程序将在干净的临时目录注入所选代理并启动登录流程（AGY 自动启用文件存储模式），登录成功后立即加密入库并清理临时目录。"
-              : "支持原生 auth.json、antigravity-oauth-token，以及 sub2api（单条/批量导出）、CPA (CLIProxyAPI) 和 AGY JSON 列表，自动识别平台并无损转换后加密入库。"}
+              : "支持一次多选多个独立 JSON 文件，也支持单个批量导出文件（sub2api、CPA、AGY Tool JSON 列表及原生凭据），自动识别 Codex / AGY 平台、无损转换并按账号去重。"}
           </p>
           {error && (
             <div className="warning" role="alert">
@@ -964,8 +1249,270 @@ function DeleteAccountModal({
   );
 }
 
+function BatchRouteModal({
+  selectedAccounts,
+  routes,
+  t3Ids,
+  revision,
+  busy,
+  close,
+  onDone,
+}: {
+  selectedAccounts: VaultAccount[];
+  routes: Routes | null;
+  t3Ids: Set<string>;
+  revision: string;
+  busy: boolean;
+  close: () => void;
+  onDone: (next: VaultState, msg: string) => Promise<void>;
+}) {
+  const [routeKey, setRouteKey] = useState(routes?.items[0]?.key ?? "");
+  const linkedCount = selectedAccounts.filter(
+    (a) => !!a.t3InstanceId && t3Ids.has(a.t3InstanceId),
+  ).length;
+  const [syncT3, setSyncT3] = useState(linkedCount > 0);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (saving || busy) return;
+    setSaving(true);
+    setError("");
+    try {
+      const res = await invoke<{
+        vault: VaultState;
+        updatedCount: number;
+        syncedT3: number;
+        skippedT3: number;
+        warning: string;
+      }>("vault_batch_set_route", {
+        ids: selectedAccounts.map((a) => a.id),
+        routeKey,
+        syncT3: syncT3 && linkedCount > 0,
+        expectedRevision: revision,
+      });
+      const routeText = routeKey
+        ? `线路「${routeKey}」`
+        : "「未指定线路」";
+      const t3Text = res.syncedT3
+        ? `，并同步更新了 ${res.syncedT3} 个 T3 实例代理`
+        : "";
+      const warnText = res.warning ? `（${res.warning}）` : "";
+      await onDone(
+        res.vault,
+        `已为 ${res.updatedCount} 个账号批量设置${routeText}${t3Text}${warnText}。`,
+      );
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="shade">
+      <form
+        role="dialog"
+        className="panel form dialog"
+        onSubmit={(e) => void submit(e)}
+      >
+        <header>
+          <h2>批量设置静态线路（{selectedAccounts.length} 个账号）</h2>
+          <button
+            type="button"
+            aria-label="关闭"
+            disabled={saving}
+            onClick={close}
+          >
+            <X />
+          </button>
+        </header>
+        <fieldset disabled={saving || busy}>
+          <label>
+            目标静态线路
+            <select
+              value={routeKey}
+              onChange={(e) => setRouteKey(e.target.value)}
+            >
+              <option value="">清除线路绑定（未指定线路）</option>
+              {routes?.items.map((r) => (
+                <option key={r.key} value={r.key}>
+                  {routeName(r)} · {r.host}:{r.port}
+                </option>
+              ))}
+            </select>
+          </label>
+          {linkedCount > 0 && (
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={syncT3}
+                onChange={(e) => setSyncT3(e.target.checked)}
+              />
+              <span>
+                同时同步更新已加入 T3 的 {linkedCount} 个实例代理（需先退出 T3）
+              </span>
+            </label>
+          )}
+          {error && (
+            <div className="warning" role="alert">
+              {error}
+            </div>
+          )}
+          <div className="actions">
+            <button type="button" onClick={close}>
+              取消
+            </button>
+            <button type="submit" className="primary">
+              {saving ? "应用中…" : "应用到所选账号"}
+            </button>
+          </div>
+        </fieldset>
+      </form>
+    </div>
+  );
+}
+
+function BatchDeleteModal({
+  selectedAccounts,
+  t3Ids,
+  revision,
+  busy,
+  close,
+  onDone,
+}: {
+  selectedAccounts: VaultAccount[];
+  t3Ids: Set<string>;
+  revision: string;
+  busy: boolean;
+  close: () => void;
+  onDone: (next: VaultState, msg: string) => Promise<void>;
+}) {
+  const removableT3Count = selectedAccounts.filter(
+    (a) =>
+      !!a.t3InstanceId &&
+      t3Ids.has(a.t3InstanceId) &&
+      !isDefaultSlot(a.t3InstanceId),
+  ).length;
+  const protectedDefaultCount = selectedAccounts.filter(
+    (a) =>
+      !!a.t3InstanceId &&
+      t3Ids.has(a.t3InstanceId) &&
+      isDefaultSlot(a.t3InstanceId),
+  ).length;
+  const [removeFromT3, setRemoveFromT3] = useState(removableT3Count > 0);
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState("");
+
+  async function runDelete(mode: "t3_only" | "delete") {
+    setWorking(true);
+    setError("");
+    try {
+      const res = await invoke<{
+        vault: VaultState;
+        deletedCount: number;
+        removedT3: number;
+        skippedDefault: number;
+        warning: string;
+      }>("vault_batch_delete", {
+        ids: selectedAccounts.map((a) => a.id),
+        mode,
+        removeFromT3: mode === "t3_only" || removeFromT3,
+        expectedRevision: revision,
+      });
+      const notes: string[] = [];
+      if (mode === "t3_only") {
+        notes.push(`已从 T3 Code 批量移除 ${res.removedT3} 个实例（账号库已保留）`);
+      } else {
+        notes.push(`已从账号库批量删除 ${res.deletedCount} 个账号`);
+        if (res.removedT3) notes.push(`同时移除 ${res.removedT3} 个 T3 实例`);
+      }
+      if (res.skippedDefault) {
+        notes.push(`跳过 ${res.skippedDefault} 个受保护默认槽位`);
+      }
+      if (res.warning) notes.push(res.warning);
+      await onDone(res.vault, `${notes.join("，")}。`);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  return (
+    <div className="shade">
+      <section role="dialog" className="panel form dialog">
+        <header>
+          <h2>批量移除或删除（{selectedAccounts.length} 个账号）</h2>
+          <button
+            type="button"
+            aria-label="关闭"
+            disabled={working}
+            onClick={close}
+          >
+            <X />
+          </button>
+        </header>
+        <fieldset disabled={working || busy}>
+          <p>
+            已选择 {selectedAccounts.length} 个账号。可选择仅从 T3 Code
+            移除自定义实例（保留账号库），或从账号库彻底删除这些加密凭据。此操作不会删除历史聊天数据库。
+          </p>
+          {protectedDefaultCount > 0 && (
+            <div className="tip">
+              <CircleAlert />
+              所选账号中包含 {protectedDefaultCount} 个关联 T3 默认槽位（codex /
+              antigravity）的记录，默认槽位受保护不会被从 T3 删除。
+            </div>
+          )}
+          {removableT3Count > 0 && (
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={removeFromT3}
+                onChange={(e) => setRemoveFromT3(e.target.checked)}
+              />
+              <span>
+                彻底删除时同时从 T3 Code 移除 {removableT3Count} 个非默认实例（需先退出
+                T3）
+              </span>
+            </label>
+          )}
+          {error && (
+            <div className="warning" role="alert">
+              {error}
+            </div>
+          )}
+          <div className="actions">
+            <button type="button" onClick={close}>
+              取消
+            </button>
+            {removableT3Count > 0 && (
+              <button
+                type="button"
+                onClick={() => void runDelete("t3_only")}
+              >
+                仅从 T3 移除
+              </button>
+            )}
+            <button
+              type="button"
+              className="danger-solid"
+              onClick={() => void runDelete("delete")}
+            >
+              {working ? "处理中…" : `彻底删除 (${selectedAccounts.length})`}
+            </button>
+          </div>
+        </fieldset>
+      </section>
+    </div>
+  );
+}
+
 function ExportModal({
   accounts,
+  initialSelectedIds,
   routes,
   t3Ids,
   hidden,
@@ -974,6 +1521,7 @@ function ExportModal({
   onDone,
 }: {
   accounts: VaultAccount[];
+  initialSelectedIds?: string[];
   routes: Routes | null;
   t3Ids: Set<string>;
   hidden: boolean;
@@ -982,7 +1530,9 @@ function ExportModal({
   onDone: (msg: string) => Promise<void>;
 }) {
   const [selected, setSelected] = useState<string[]>(() =>
-    accounts.map((a) => a.id),
+    initialSelectedIds && initialSelectedIds.length > 0
+      ? initialSelectedIds
+      : accounts.map((a) => a.id),
   );
   const [includeRoutes, setIncludeRoutes] = useState(true);
   const [routeScope, setRouteScope] = useState<"linked" | "all">("linked");

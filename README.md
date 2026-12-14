@@ -16,7 +16,8 @@ Windows 本地工具，用于统一管理 Codex 与 Antigravity（AGY）账号�
 
 ## 账号管理、本地 CLI 切换与跨电脑迁移
 
-- **加密账号库与多格式凭据导入**：账号凭据以 Windows DPAPI 按当前用户加密保存于 `%LOCALAPPDATA%\T3AccountManager\accounts\vault.dpapi`，界面仅展示脱敏标识，不回显原始令牌。新增账号支持一键启动隔离 CLI 登录，也支持直接导入原生 `auth.json` / `antigravity-oauth-token`、**sub2api 导出文件（单条或批量 `accounts[]`）**、**CPA (CLIProxyAPI) 扁平 JSON** 与 AGY JSON 列表，自动识别平台、无损转换为原生格式并按账号身份去重。
+- **加密账号库与多格式批量导入**：账号凭据以 Windows DPAPI 按当前用户加密保存于 `%LOCALAPPDATA%\T3AccountManager\accounts\vault.dpapi`，界面仅展示脱敏标识，不回显原始令牌。新增账号支持一键启动隔离 CLI 登录，也支持**多选多个独立文件**或导入单个批量导出文件，原生兼容 `auth.json` / `antigravity-oauth-token`、**sub2api（单条或批量 `accounts[]`）**、**CPA (CLIProxyAPI) 扁平 JSON** 与 AGY Tool JSON 列表，自动识别 Codex / AGY 平台、无损转换并跨文件去重。
+- **批量选择与批量管理**：账号列表支持表头全选/半选、单行勾选与 `Shift + 点击` 区间连选，选中后可一键**批量设置静态线路（可选同步更新已加入的 T3 实例代理）**、**批量同步/加入 T3**、**批量导出预选**与**批量分层删除**（仅从 T3 移除或彻底删除，自动保护默认槽位）。
 - **一键切换本地 CLI（Codex & AGY）**：
   - 切换前自动将原本地 CLI 凭据加密备份至 `accounts\cli-backups\`（按类型保留最近 10 份）。
   - **Codex**：原子写入 `%USERPROFILE%\.codex\auth.json`，不覆盖 `~/.codex/config.toml` 中的其他配置（若检测到 `requires_openai_auth = false` 会给出提示）。
@@ -65,7 +66,7 @@ Windows 本地工具，用于统一管理 Codex 与 Antigravity（AGY）账号�
 
 ## 构建与打包安装包
 
-前端位于 `src/`，全部核心逻辑（实例读取、代理绑定、内置 `--bridge` 桥接、DPAPI 账号库、`.t3pack` 加密与用量查询）位于 `src-tauri/src/`。运行 `npm run installer` 可生成标准 Windows NSIS 安装程序（`src-tauri/target/release/bundle/nsis/Account Manager_0.2.1_x64-setup.exe`），运行 `npm run package` 可生成绿色单文件 `src-tauri/target/release/account-manager.exe`。
+前端位于 `src/`，全部核心逻辑（实例读取、代理绑定、内置 `--bridge` 桥接、DPAPI 账号库、`.t3pack` 加密与用量查询）位于 `src-tauri/src/`。运行 `npm run installer` 可生成标准 Windows NSIS 安装程序（`src-tauri/target/release/bundle/nsis/Account Manager_0.2.2_x64-setup.exe`），运行 `npm run package` 可生成绿色单文件 `src-tauri/target/release/account-manager.exe`。
 
     npm run build
     python -X utf8 tools/check_ui.py

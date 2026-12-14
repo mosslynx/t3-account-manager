@@ -860,10 +860,84 @@ select {
   border-color: var(--orange) !important;
   color: var(--orange) !important;
 }
+.vault-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: 10px;
+  border-radius: 12px;
+  background: #252236;
+  border: 1px solid #57498c;
+}
+.vault-batch-info,
+.vault-batch-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.vault-batch-info {
+  color: #e4dcff;
+  font-size: 13px;
+}
+.vault-batch-info svg {
+  color: var(--lime);
+}
+.vault-batch-bar button {
+  font-size: 12px;
+  padding: 6px 11px;
+  background: #1a1924;
+  border-color: #46435c;
+  color: #ededf5;
+}
+.vault-batch-bar button:hover:enabled {
+  background: var(--lime);
+  border-color: transparent;
+  color: var(--ink);
+}
+.vault-batch-bar .batch-clear {
+  background: transparent;
+  border-color: transparent;
+  color: #b5b2cc;
+  padding: 4px 8px;
+}
+.vault-batch-bar .batch-clear:hover:enabled {
+  background: #ffffff14;
+  color: white;
+}
+.vault-batch-bar .batch-danger {
+  border-color: #6b3630;
+  color: #ffb6a8;
+}
+.vault-batch-bar .batch-danger:hover:enabled {
+  background: #d94a38;
+  border-color: transparent;
+  color: white;
+}
 .vault-list .row {
   grid-template-columns:
-    minmax(0, 1.35fr) minmax(0, 1fr) minmax(150px, 0.9fr)
-    262px;
+    26px minmax(0, 1.3fr) minmax(0, 0.95fr) minmax(140px, 0.85fr)
+    256px;
+}
+.vault-list .row-selected {
+  background: color-mix(in srgb, var(--purple) 11%, transparent);
+  box-shadow: inset 3px 0 0 var(--lime);
+}
+.row-check {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.row-check input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--lime);
+  cursor: pointer;
 }
 .deploy-tags {
   flex-wrap: wrap;
