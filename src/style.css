@@ -702,17 +702,16 @@ small,
 .route strong {
   font-size: 19px;
 }
+.route button:first-of-type {
+  margin-left: auto;
+}
 .route button,
 .route button:hover:enabled {
-  margin-left: auto;
   color: white;
   background: var(--ink);
 }
 .route button:hover:enabled {
   color: var(--lime);
-}
-.route button + button {
-  margin-left: 0;
 }
 .route p {
   font-size: 13px;

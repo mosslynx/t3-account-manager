@@ -272,6 +272,13 @@ with sync_playwright() as pw:
     p.get_by_text("验证并保存").click()
     assert "未保存" in L(".dialog .warning").inner_text()
     L(".dialog header button").click()
+    # Verify hovering 2nd/3rd buttons in .route banner never shifts 环境设置 button
+    env_btn = L(".route").get_by_role("button", name="环境设置", exact=True)
+    env_x_before = env_btn.bounding_box()["x"]
+    L(".route").get_by_text("添加线路", exact=False).hover()
+    assert abs(env_btn.bounding_box()["x"] - env_x_before) < 1
+    L(".route").get_by_text("验证出口 IP", exact=False).hover()
+    assert abs(env_btn.bounding_box()["x"] - env_x_before) < 1
     p.get_by_text("添加线路", exact=False).click()
     assert L("input[name=label]").input_value() == ""
     assert L("input[name=host]").input_value() == ""
