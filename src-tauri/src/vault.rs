@@ -9,7 +9,7 @@ use crate::{
     },
     win32::{
         cred_read_utf8, cred_write_utf8, dpapi_protect, dpapi_unprotect, pick_file_dialog,
-        pick_files_dialog,
+        pick_files_dialog, pick_folder_dialog,
     },
 };
 use aes_gcm::{
@@ -198,6 +198,43 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn format_unix_rfc3339(secs: u64, tz_suffix: &str) -> String {
+    // Howard Hinnant's civil_from_days algorithm (UTC, zero external dependencies)
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}{tz_suffix}")
+}
+
+fn jwt_exp_rfc3339(token: &str) -> String {
+    let Some(payload) = token.split('.').nth(1) else {
+        return String::new();
+    };
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')) else {
+        return String::new();
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return String::new();
+    };
+    val["exp"]
+        .as_u64()
+        .filter(|&e| e > 946_684_800)
+        .map(|e| format_unix_rfc3339(e, "+00:00"))
+        .unwrap_or_default()
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -1629,6 +1666,429 @@ fn action_export_bundle(ctx: &VaultContext, req: &Value) -> Res<Value> {
     }))
 }
 
+fn safe_export_filename(prefix: &str, seed: &str, used: &mut HashSet<String>) -> String {
+    let mut base = String::new();
+    let mut prev_sep = false;
+    for ch in seed.trim().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+            base.push(ch);
+            prev_sep = false;
+        } else if !prev_sep {
+            base.push('_');
+            prev_sep = true;
+        }
+    }
+    let clean = base.trim_matches(['_', '-', '.']);
+    let stem = if clean.is_empty() {
+        prefix.to_owned()
+    } else {
+        let mut s = format!("{prefix}-{clean}");
+        s.truncate(72);
+        s
+    };
+    let mut candidate = format!("{stem}.json");
+    let mut idx = 2usize;
+    while !used.insert(candidate.to_ascii_lowercase()) {
+        candidate = format!("{stem}_{idx}.json");
+        idx += 1;
+    }
+    candidate
+}
+
+fn extract_codex_export_fields(acc: &VaultEntry) -> Option<Value> {
+    let parsed: Value = serde_json::from_str(&acc.credential).ok()?;
+    let obj = parsed.as_object()?;
+    let tokens = obj.get("tokens").and_then(Value::as_object);
+    let id_token = tokens
+        .and_then(|t| non_empty_str(t, "id_token"))
+        .unwrap_or("");
+    let access_token = tokens
+        .and_then(|t| non_empty_str(t, "access_token"))
+        .unwrap_or("");
+    let refresh_token = tokens
+        .and_then(|t| non_empty_str(t, "refresh_token"))
+        .unwrap_or("");
+    let account_id = tokens
+        .and_then(|t| non_empty_str(t, "account_id"))
+        .unwrap_or("");
+    let api_key = non_empty_str(obj, "OPENAI_API_KEY").unwrap_or("");
+    let last_refresh = non_empty_str(obj, "last_refresh").unwrap_or("");
+    let email = (!id_token.is_empty())
+        .then(|| jwt_email(id_token))
+        .filter(|s| !s.is_empty())
+        .or_else(|| acc.identity.strip_prefix("codex:email:").map(str::to_owned))
+        .unwrap_or_default();
+    let expired = if !access_token.is_empty() {
+        jwt_exp_rfc3339(access_token)
+    } else {
+        String::new()
+    };
+    let expired = if expired.is_empty() && !id_token.is_empty() {
+        jwt_exp_rfc3339(id_token)
+    } else {
+        expired
+    };
+    Some(json!({
+        "id_token": id_token,
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "account_id": account_id,
+        "api_key": api_key,
+        "last_refresh": last_refresh,
+        "email": email,
+        "expired": expired,
+    }))
+}
+
+fn extract_agy_export_fields(acc: &VaultEntry) -> Option<Value> {
+    let parsed: Value = serde_json::from_str(&acc.credential).ok()?;
+    let obj = parsed.as_object()?;
+    let nested = obj.get("token").and_then(Value::as_object);
+    let access_token = nested
+        .and_then(|t| non_empty_str(t, "access_token"))
+        .or_else(|| non_empty_str(obj, "access_token"))
+        .unwrap_or("");
+    let refresh_token = nested
+        .and_then(|t| non_empty_str(t, "refresh_token"))
+        .or_else(|| non_empty_str(obj, "refresh_token"))
+        .unwrap_or("");
+    let expiry = nested
+        .and_then(|t| non_empty_str(t, "expiry"))
+        .filter(|s| !s.starts_with("2000-01-01"))
+        .unwrap_or("");
+    let email = non_empty_str(obj, "id_token_email")
+        .or_else(|| non_empty_str(obj, "email"))
+        .map(str::to_owned)
+        .or_else(|| {
+            acc.identity
+                .strip_prefix("antigravity:email:")
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    Some(json!({
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "email": email,
+        "expired": expiry,
+    }))
+}
+
+fn action_export_external(ctx: &VaultContext, req: &Value) -> Res<Value> {
+    let doc = ctx.load_doc()?;
+    let format = req["format"].as_str().unwrap_or("").trim();
+    if !matches!(format, "cpa" | "sub2api" | "agy_json") {
+        return Err("不支持的外部导出格式".into());
+    }
+    let ids: Vec<&str> = req["accountIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .collect();
+    if ids.is_empty() {
+        return Err("请至少选择一个要导出的账号".into());
+    }
+    let out_raw = req["outputPath"].as_str().unwrap_or("").trim();
+    if out_raw.is_empty() {
+        return Err(if format == "cpa" {
+            "请选择导出目标文件夹".into()
+        } else {
+            "请选择导出文件路径".into()
+        });
+    }
+    let out_path = PathBuf::from(out_raw);
+    if !out_path.is_absolute() {
+        return Err("导出路径必须为绝对路径".into());
+    }
+
+    let mut accounts = Vec::new();
+    for id in ids {
+        let acc = doc.accounts.get(id).ok_or("所选账号已变化，请刷新后重试")?;
+        accounts.push(acc);
+    }
+
+    let mut exported_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut written_files: Vec<String> = Vec::new();
+
+    match format {
+        "cpa" => {
+            fs::create_dir_all(&out_path).map_err(|_| "无法创建导出目标文件夹")?;
+            let mut used_names = HashSet::new();
+            let now_iso = format_unix_rfc3339(now_secs(), "+00:00");
+            for acc in accounts {
+                if acc.driver == "codex" {
+                    let Some(f) = extract_codex_export_fields(acc) else {
+                        skipped_count += 1;
+                        continue;
+                    };
+                    let id_tok = f["id_token"].as_str().unwrap_or("");
+                    let acc_tok = f["access_token"].as_str().unwrap_or("");
+                    let ref_tok = f["refresh_token"].as_str().unwrap_or("");
+                    if id_tok.is_empty() && acc_tok.is_empty() && ref_tok.is_empty() {
+                        skipped_count += 1;
+                        continue;
+                    }
+                    let email = f["email"].as_str().unwrap_or("");
+                    let account_id = f["account_id"].as_str().unwrap_or("");
+                    let last_refresh = f["last_refresh"].as_str().unwrap_or("");
+                    let expired = f["expired"].as_str().unwrap_or("");
+                    let mut cpa_obj = Map::new();
+                    cpa_obj.insert("access_token".into(), json!(acc_tok));
+                    if !account_id.is_empty() {
+                        cpa_obj.insert("account_id".into(), json!(account_id));
+                    }
+                    cpa_obj.insert("disabled".into(), json!(false));
+                    if !email.is_empty() {
+                        cpa_obj.insert("email".into(), json!(email));
+                    }
+                    if !expired.is_empty() {
+                        cpa_obj.insert("expired".into(), json!(expired));
+                    }
+                    if !id_tok.is_empty() {
+                        cpa_obj.insert("id_token".into(), json!(id_tok));
+                    }
+                    cpa_obj.insert(
+                        "last_refresh".into(),
+                        json!(if last_refresh.is_empty() {
+                            now_iso.as_str()
+                        } else {
+                            last_refresh
+                        }),
+                    );
+                    if !ref_tok.is_empty() {
+                        cpa_obj.insert("refresh_token".into(), json!(ref_tok));
+                    }
+                    cpa_obj.insert("type".into(), json!("codex"));
+                    let seed = if !email.is_empty() {
+                        email.split('@').next().unwrap_or(email)
+                    } else {
+                        &acc.id
+                    };
+                    let fname = safe_export_filename("codex", seed, &mut used_names);
+                    let mut bytes = serde_json::to_vec_pretty(&Value::Object(cpa_obj))
+                        .map_err(|_| "序列化 CPA 文件失败")?;
+                    bytes.push(b'\n');
+                    atomic_write_bytes(&out_path.join(&fname), &bytes)?;
+                    written_files.push(fname);
+                    exported_count += 1;
+                } else {
+                    let Some(f) = extract_agy_export_fields(acc) else {
+                        skipped_count += 1;
+                        continue;
+                    };
+                    let acc_tok = f["access_token"].as_str().unwrap_or("");
+                    let ref_tok = f["refresh_token"].as_str().unwrap_or("");
+                    if acc_tok.is_empty() && ref_tok.is_empty() {
+                        skipped_count += 1;
+                        continue;
+                    }
+                    let email = f["email"].as_str().unwrap_or("");
+                    let expired = f["expired"].as_str().unwrap_or("");
+                    let mut cpa_obj = Map::new();
+                    if !acc_tok.is_empty() && acc_tok != "expired" {
+                        cpa_obj.insert("access_token".into(), json!(acc_tok));
+                    }
+                    cpa_obj.insert("disabled".into(), json!(false));
+                    if !email.is_empty() {
+                        cpa_obj.insert("email".into(), json!(email));
+                    }
+                    if !expired.is_empty() {
+                        cpa_obj.insert("expired".into(), json!(expired));
+                    }
+                    if !ref_tok.is_empty() {
+                        cpa_obj.insert("refresh_token".into(), json!(ref_tok));
+                    }
+                    cpa_obj.insert("type".into(), json!("antigravity"));
+                    let seed = if !email.is_empty() {
+                        email.split('@').next().unwrap_or(email)
+                    } else {
+                        &acc.id
+                    };
+                    let fname = safe_export_filename("antigravity", seed, &mut used_names);
+                    let mut bytes = serde_json::to_vec_pretty(&Value::Object(cpa_obj))
+                        .map_err(|_| "序列化 CPA 文件失败")?;
+                    bytes.push(b'\n');
+                    atomic_write_bytes(&out_path.join(&fname), &bytes)?;
+                    written_files.push(fname);
+                    exported_count += 1;
+                }
+            }
+            if exported_count == 0 {
+                return Err("所选账号中没有可导出为 CPA 格式的 OAuth 凭据".into());
+            }
+        }
+        "sub2api" => {
+            let mut entries = Vec::new();
+            let now_iso = format_unix_rfc3339(now_secs(), "Z");
+            for acc in accounts {
+                if acc.driver == "codex" {
+                    let Some(f) = extract_codex_export_fields(acc) else {
+                        skipped_count += 1;
+                        continue;
+                    };
+                    let id_tok = f["id_token"].as_str().unwrap_or("");
+                    let acc_tok = f["access_token"].as_str().unwrap_or("");
+                    let ref_tok = f["refresh_token"].as_str().unwrap_or("");
+                    let api_key = f["api_key"].as_str().unwrap_or("");
+                    let account_id = f["account_id"].as_str().unwrap_or("");
+                    let email = f["email"].as_str().unwrap_or("");
+                    let last_refresh = f["last_refresh"].as_str().unwrap_or("");
+                    let expired = f["expired"].as_str().unwrap_or("");
+                    let label_name = if !email.is_empty() { email } else { &acc.name };
+                    if !id_tok.is_empty() || !acc_tok.is_empty() || !ref_tok.is_empty() {
+                        let mut creds = Map::new();
+                        if !acc_tok.is_empty() {
+                            creds.insert("access_token".into(), json!(acc_tok));
+                        }
+                        if !ref_tok.is_empty() {
+                            creds.insert("refresh_token".into(), json!(ref_tok));
+                        }
+                        if !id_tok.is_empty() {
+                            creds.insert("id_token".into(), json!(id_tok));
+                        }
+                        if !account_id.is_empty() {
+                            creds.insert("chatgpt_account_id".into(), json!(account_id));
+                        }
+                        if !email.is_empty() {
+                            creds.insert("email".into(), json!(email));
+                        }
+                        if !expired.is_empty() {
+                            creds.insert("expires_at".into(), json!(expired));
+                        }
+                        let mut extra = Map::new();
+                        if !email.is_empty() {
+                            extra.insert("email".into(), json!(email));
+                        }
+                        if !last_refresh.is_empty() {
+                            extra.insert("last_refresh".into(), json!(last_refresh));
+                        }
+                        entries.push(json!({
+                            "name": label_name,
+                            "platform": "openai",
+                            "type": "oauth",
+                            "credentials": Value::Object(creds),
+                            "extra": Value::Object(extra),
+                        }));
+                        exported_count += 1;
+                    } else if !api_key.is_empty() {
+                        entries.push(json!({
+                            "name": label_name,
+                            "platform": "openai",
+                            "type": "apikey",
+                            "credentials": { "api_key": api_key },
+                            "extra": {},
+                        }));
+                        exported_count += 1;
+                    } else {
+                        skipped_count += 1;
+                    }
+                } else {
+                    let Some(f) = extract_agy_export_fields(acc) else {
+                        skipped_count += 1;
+                        continue;
+                    };
+                    let acc_tok = f["access_token"].as_str().unwrap_or("");
+                    let ref_tok = f["refresh_token"].as_str().unwrap_or("");
+                    let email = f["email"].as_str().unwrap_or("");
+                    if acc_tok.is_empty() && ref_tok.is_empty() {
+                        skipped_count += 1;
+                        continue;
+                    }
+                    let mut creds = Map::new();
+                    if !ref_tok.is_empty() {
+                        creds.insert("refresh_token".into(), json!(ref_tok));
+                    }
+                    if !acc_tok.is_empty() && acc_tok != "expired" {
+                        creds.insert("access_token".into(), json!(acc_tok));
+                    }
+                    if !email.is_empty() {
+                        creds.insert("email".into(), json!(email));
+                    }
+                    let mut extra = Map::new();
+                    if !email.is_empty() {
+                        extra.insert("email".into(), json!(email));
+                    }
+                    entries.push(json!({
+                        "name": if !email.is_empty() { email } else { &acc.name },
+                        "platform": "antigravity",
+                        "type": "oauth",
+                        "credentials": Value::Object(creds),
+                        "extra": Value::Object(extra),
+                    }));
+                    exported_count += 1;
+                }
+            }
+            if exported_count == 0 {
+                return Err("所选账号中没有可导出为 sub2api 格式的凭据".into());
+            }
+            let payload = json!({
+                "exported_at": now_iso,
+                "proxies": [],
+                "accounts": entries,
+            });
+            let mut bytes =
+                serde_json::to_vec_pretty(&payload).map_err(|_| "序列化 sub2api 文件失败")?;
+            bytes.push(b'\n');
+            atomic_write_bytes(&out_path, &bytes)?;
+            written_files.push(
+                out_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("sub2api.json")
+                    .to_owned(),
+            );
+        }
+        "agy_json" => {
+            let mut entries = Vec::new();
+            for acc in accounts {
+                if acc.driver != "antigravity" {
+                    skipped_count += 1;
+                    continue;
+                }
+                let Some(f) = extract_agy_export_fields(acc) else {
+                    skipped_count += 1;
+                    continue;
+                };
+                let ref_tok = f["refresh_token"].as_str().unwrap_or("");
+                let email = f["email"].as_str().unwrap_or("");
+                if ref_tok.is_empty() {
+                    skipped_count += 1;
+                    continue;
+                }
+                entries.push(json!({
+                    "email": if !email.is_empty() { email } else { &acc.name },
+                    "refresh_token": ref_tok,
+                }));
+                exported_count += 1;
+            }
+            if exported_count == 0 {
+                return Err("所选账号中没有含 refresh_token 的 Antigravity (AGY) 账号".into());
+            }
+            let mut bytes = serde_json::to_vec_pretty(&Value::Array(entries))
+                .map_err(|_| "序列化 AGY JSON 列表失败")?;
+            bytes.push(b'\n');
+            atomic_write_bytes(&out_path, &bytes)?;
+            written_files.push(
+                out_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("antigravity_accounts.json")
+                    .to_owned(),
+            );
+        }
+        _ => unreachable!(),
+    }
+
+    Ok(json!({
+        "format": format,
+        "path": out_path.to_string_lossy(),
+        "exportedCount": exported_count,
+        "skippedCount": skipped_count,
+        "files": written_files,
+    }))
+}
+
 fn plan_route_merge(
     existing_routes: &BTreeMap<String, String>,
     incoming: &[Value],
@@ -1958,6 +2418,11 @@ pub fn manage_with(ctx: &VaultContext, req: &Value) -> Res<Value> {
         let paths = pick_files_dialog(filter)?;
         return Ok(json!({"paths": paths}));
     }
+    if action == "pick_folder" {
+        let title = req["title"].as_str().unwrap_or("选择导出文件夹");
+        let path = pick_folder_dialog(title)?;
+        return Ok(json!({"path": path}));
+    }
     let _lock = ctx.lock_vault()?;
     match action {
         "list" => Ok(public_state(ctx, &ctx.load_doc()?)),
@@ -1972,6 +2437,7 @@ pub fn manage_with(ctx: &VaultContext, req: &Value) -> Res<Value> {
         "capture_local" => action_capture_local(ctx, req),
         "switch_cli" => action_switch_cli(ctx, req),
         "export_bundle" => action_export_bundle(ctx, req),
+        "export_external" => action_export_external(ctx, req),
         "inspect_bundle" => action_inspect_bundle(ctx, req),
         "import_bundle" => action_import_bundle(ctx, req),
         _ => Err("不支持的账号库操作".into()),
@@ -2445,5 +2911,163 @@ mod tests {
         .unwrap();
         assert_eq!(b_del["deletedIds"].as_array().unwrap().len(), 2);
         assert_eq!(b_del["vault"]["accounts"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn export_cpa_sub2api_and_agy_json_roundtrip() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(d.path());
+
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+        let id_body = URL_SAFE_NO_PAD.encode(r#"{"email":"rt_user@icloud.com","exp":1798104117}"#);
+        let id_jwt = format!("{header}.{id_body}.sig");
+        let codex_raw = json!({
+            "OPENAI_API_KEY": null,
+            "tokens": {
+                "id_token": id_jwt,
+                "access_token": id_jwt,
+                "refresh_token": "rt_ref_demo",
+                "account_id": "53025094-adf5-4f36-999f-edd7cb3ec956"
+            },
+            "last_refresh": "2026-12-14T09:21:57+00:00"
+        })
+        .to_string();
+        manage_with(
+            &ctx,
+            &json!({
+                "action": "upsert",
+                "id": "codex_rt",
+                "driver": "codex",
+                "name": "RT Codex",
+                "routeKey": "codex",
+                "credential": codex_raw
+            }),
+        )
+        .unwrap();
+        manage_with(
+            &ctx,
+            &json!({
+                "action": "upsert",
+                "id": "agy_rt",
+                "driver": "antigravity",
+                "name": "RT AGY",
+                "routeKey": "antigravity",
+                "credential": sample_agy("rt_agy@gmail.com", "ya29.rt")
+            }),
+        )
+        .unwrap();
+
+        // 1. Export CPA directory (one file per account) and round-trip into a fresh vault
+        let cpa_dir = d.path().join("cpa-out");
+        let cpa_res = manage_with(
+            &ctx,
+            &json!({
+                "action": "export_external",
+                "format": "cpa",
+                "accountIds": ["codex_rt", "agy_rt"],
+                "outputPath": cpa_dir.to_string_lossy()
+            }),
+        )
+        .unwrap();
+        assert_eq!(cpa_res["exportedCount"], 2);
+        let files = cpa_res["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        let cpa_codex_val: Value = serde_json::from_str(
+            &fs::read_to_string(cpa_dir.join(files[0].as_str().unwrap())).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cpa_codex_val["type"], "codex");
+        assert_eq!(cpa_codex_val["email"], "rt_user@icloud.com");
+        assert_eq!(
+            cpa_codex_val["account_id"],
+            "53025094-adf5-4f36-999f-edd7cb3ec956"
+        );
+        assert_eq!(cpa_codex_val["disabled"], false);
+        assert!(cpa_codex_val["expired"]
+            .as_str()
+            .unwrap()
+            .starts_with("2026-12-24T"));
+
+        let d2 = tempfile::tempdir().unwrap();
+        let ctx2 = test_ctx(d2.path());
+        let batch_files: Vec<Value> = files
+            .iter()
+            .map(|f| {
+                let name = f.as_str().unwrap();
+                json!({
+                    "file": name,
+                    "content": fs::read_to_string(cpa_dir.join(name)).unwrap()
+                })
+            })
+            .collect();
+        let reimp_cpa = manage_with(
+            &ctx2,
+            &json!({
+                "action": "import_credential_batch",
+                "driver": "codex",
+                "name": "",
+                "routeKey": "",
+                "files": batch_files
+            }),
+        )
+        .unwrap();
+        assert_eq!(reimp_cpa["importedIds"].as_array().unwrap().len(), 2);
+
+        // 2. Export sub2api single JSON and round-trip into a fresh vault
+        let sub2_path = d.path().join("sub2api.json");
+        let sub2_res = manage_with(
+            &ctx,
+            &json!({
+                "action": "export_external",
+                "format": "sub2api",
+                "accountIds": ["codex_rt", "agy_rt"],
+                "outputPath": sub2_path.to_string_lossy()
+            }),
+        )
+        .unwrap();
+        assert_eq!(sub2_res["exportedCount"], 2);
+        let d3 = tempfile::tempdir().unwrap();
+        let ctx3 = test_ctx(d3.path());
+        let reimp_sub2 = manage_with(
+            &ctx3,
+            &json!({
+                "action": "import_credential_text",
+                "driver": "codex",
+                "name": "",
+                "routeKey": "",
+                "content": fs::read_to_string(&sub2_path).unwrap()
+            }),
+        )
+        .unwrap();
+        assert_eq!(reimp_sub2["importedIds"].as_array().unwrap().len(), 2);
+
+        // 3. Export AGY Tool JSON list (skips Codex cleanly) and round-trip
+        let agy_list_path = d.path().join("agy-list.json");
+        let agy_res = manage_with(
+            &ctx,
+            &json!({
+                "action": "export_external",
+                "format": "agy_json",
+                "accountIds": ["codex_rt", "agy_rt"],
+                "outputPath": agy_list_path.to_string_lossy()
+            }),
+        )
+        .unwrap();
+        assert_eq!(agy_res["exportedCount"], 1);
+        assert_eq!(agy_res["skippedCount"], 1);
+        let d4 = tempfile::tempdir().unwrap();
+        let ctx4 = test_ctx(d4.path());
+        let reimp_agy = manage_with(
+            &ctx4,
+            &json!({
+                "action": "import_credential_text",
+                "driver": "antigravity",
+                "name": "",
+                "routeKey": "",
+                "content": fs::read_to_string(&agy_list_path).unwrap()
+            }),
+        )
+        .unwrap();
+        assert_eq!(reimp_agy["importedIds"].as_array().unwrap().len(), 1);
     }
 }

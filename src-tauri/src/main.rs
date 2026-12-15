@@ -48,7 +48,9 @@ fn main() {
             accounts::vault_undo_t3,
             accounts::vault_pick_file,
             accounts::vault_pick_files,
+            accounts::vault_pick_folder,
             accounts::vault_export_bundle,
+            accounts::vault_export_external,
             accounts::vault_inspect_bundle,
             accounts::vault_import_bundle
         ])

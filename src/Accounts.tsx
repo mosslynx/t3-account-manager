@@ -1810,6 +1810,8 @@ function BatchDeleteModal({
   );
 }
 
+type ExportFormat = "t3pack" | "cpa" | "sub2api" | "agy_json";
+
 function ExportModal({
   accounts,
   initialSelectedIds,
@@ -1829,6 +1831,7 @@ function ExportModal({
   close: () => void;
   onDone: (msg: string) => Promise<void>;
 }) {
+  const [format, setFormat] = useState<ExportFormat>("t3pack");
   const [selected, setSelected] = useState<string[]>(() =>
     initialSelectedIds && initialSelectedIds.length > 0
       ? initialSelectedIds
@@ -1850,13 +1853,41 @@ function ExportModal({
     );
   }
 
+  function changeFormat(next: ExportFormat) {
+    setFormat(next);
+    setOutputPath("");
+    setError("");
+  }
+
   async function pickOutput() {
     try {
       const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+      if (format === "cpa") {
+        const picked = await invoke<string | null>("vault_pick_folder", {
+          title: "选择 CPA (CLIProxyAPI) 导出目标文件夹",
+        });
+        if (picked) setOutputPath(picked);
+        return;
+      }
+      const cfg =
+        format === "t3pack"
+          ? {
+              defaultName: `t3-accounts-${stamp}.t3pack`,
+              filter: "T3 账号迁移包 (*.t3pack)\0*.t3pack\0",
+            }
+          : format === "sub2api"
+            ? {
+                defaultName: `sub2api-accounts-${stamp}.json`,
+                filter: "sub2api 导出文件 (*.json)\0*.json\0",
+              }
+            : {
+                defaultName: `antigravity-accounts-${stamp}.json`,
+                filter: "AGY JSON 列表 (*.json)\0*.json\0",
+              };
       const picked = await invoke<string | null>("vault_pick_file", {
         mode: "save",
-        defaultName: `t3-accounts-${stamp}.t3pack`,
-        filter: "T3 账号迁移包 (*.t3pack)\0*.t3pack\0",
+        defaultName: cfg.defaultName,
+        filter: cfg.filter,
       });
       if (picked) setOutputPath(picked);
     } catch (e) {
@@ -1871,42 +1902,74 @@ function ExportModal({
       setError("请至少勾选一个要导出的账号");
       return;
     }
-    if (passphrase.length < 6) {
-      setError("请设置至少 6 位迁移口令");
-      return;
-    }
-    if (passphrase !== confirmPass) {
-      setError("两次输入的迁移口令不一致");
-      return;
+    if (format === "t3pack") {
+      if (passphrase.length < 6) {
+        setError("请设置至少 6 位迁移口令");
+        return;
+      }
+      if (passphrase !== confirmPass) {
+        setError("两次输入的迁移口令不一致");
+        return;
+      }
     }
     if (!outputPath.trim()) {
-      setError("请选择导出文件路径");
+      setError(format === "cpa" ? "请选择导出目标文件夹" : "请选择导出文件路径");
       return;
     }
     setWorking(true);
     setError("");
     try {
-      const res = await invoke<{
-        path: string;
-        accountCount: number;
-        routeCount: number;
-        disabledT3Count: number;
-      }>("vault_export_bundle", {
-        accountIds: selected,
-        includeRoutes,
-        routeScope,
-        disableExportedT3: disableT3,
-        passphrase,
-        outputPath: outputPath.trim(),
-      });
-      await onDone(
-        `已加密导出 ${res.accountCount} 个账号` +
-          (res.routeCount ? `与 ${res.routeCount} 条静态代理线路` : "") +
-          (res.disabledT3Count
-            ? `，并已停用本机 ${res.disabledT3Count} 个 T3 实例`
-            : "") +
-          `。`,
-      );
+      if (format === "t3pack") {
+        const res = await invoke<{
+          path: string;
+          accountCount: number;
+          routeCount: number;
+          disabledT3Count: number;
+        }>("vault_export_bundle", {
+          accountIds: selected,
+          includeRoutes,
+          routeScope,
+          disableExportedT3: disableT3,
+          passphrase,
+          outputPath: outputPath.trim(),
+        });
+        await onDone(
+          `已加密导出 ${res.accountCount} 个账号` +
+            (res.routeCount ? `与 ${res.routeCount} 条静态代理线路` : "") +
+            (res.disabledT3Count
+              ? `，并已停用本机 ${res.disabledT3Count} 个 T3 实例`
+              : "") +
+            `。`,
+        );
+      } else {
+        const res = await invoke<{
+          format: string;
+          path: string;
+          exportedCount: number;
+          skippedCount: number;
+          files: string[];
+          disabledT3Count: number;
+        }>("vault_export_external", {
+          format,
+          accountIds: selected,
+          disableExportedT3: disableT3,
+          outputPath: outputPath.trim(),
+        });
+        const label =
+          format === "cpa"
+            ? "CPA 独立文件"
+            : format === "sub2api"
+              ? "sub2api 批量 JSON"
+              : "AGY Tool 列表";
+        await onDone(
+          `已按 ${label} 导出 ${res.exportedCount} 个账号` +
+            (res.skippedCount ? `（跳过 ${res.skippedCount} 个不适用账号）` : "") +
+            (res.disabledT3Count
+              ? `，并已停用本机 ${res.disabledT3Count} 个 T3 实例`
+              : "") +
+            `。`,
+        );
+      }
     } catch (err) {
       setError(String(err));
     } finally {
@@ -1928,7 +1991,7 @@ function ExportModal({
         onSubmit={(e) => void submit(e)}
       >
         <header>
-          <h2>导出加密迁移包（.t3pack）</h2>
+          <h2>导出账号凭据</h2>
           <button
             type="button"
             aria-label="关闭"
@@ -1939,6 +2002,26 @@ function ExportModal({
           </button>
         </header>
         <fieldset disabled={working || busy}>
+          <label>
+            导出格式
+            <select
+              value={format}
+              onChange={(e) => changeFormat(e.target.value as ExportFormat)}
+            >
+              <option value="t3pack">
+                加密迁移包 (.t3pack · 本工具跨机，含静态代理)
+              </option>
+              <option value="cpa">
+                CPA (CLIProxyAPI) 目录（每号一个 .json 文件）
+              </option>
+              <option value="sub2api">
+                sub2api 批量 JSON（单文件含 accounts[]）
+              </option>
+              <option value="agy_json">
+                AGY Tool 列表 JSON（仅 AGY · email / refresh_token）
+              </option>
+            </select>
+          </label>
           <div className="select-header">
             <span>
               选择要导出的账号（{selected.length}/{accounts.length}）
@@ -1985,32 +2068,37 @@ function ExportModal({
             })}
           </div>
 
-          <label className="check-row">
-            <input
-              type="checkbox"
-              checked={includeRoutes}
-              disabled={!routes?.items.length}
-              onChange={(e) => setIncludeRoutes(e.target.checked)}
-            />
-            <span>
-              同时导出静态代理配置（SOCKS5
-              线路与加密凭据，新电脑导入后自动重建）
-            </span>
-          </label>
-          {includeRoutes && (routes?.items.length ?? 0) > 0 && (
-            <label>
-              代理配置导出范围
-              <select
-                value={routeScope}
-                onChange={(e) =>
-                  setRouteScope(e.target.value as "linked" | "all")
-                }
-              >
-                <option value="linked">仅导出所选账号绑定的线路</option>
-                <option value="all">导出本机全部静态代理线路</option>
-              </select>
-            </label>
+          {format === "t3pack" && (
+            <>
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={includeRoutes}
+                  disabled={!routes?.items.length}
+                  onChange={(e) => setIncludeRoutes(e.target.checked)}
+                />
+                <span>
+                  同时导出静态代理配置（SOCKS5
+                  线路与加密凭据，新电脑导入后自动重建）
+                </span>
+              </label>
+              {includeRoutes && (routes?.items.length ?? 0) > 0 && (
+                <label>
+                  代理配置导出范围
+                  <select
+                    value={routeScope}
+                    onChange={(e) =>
+                      setRouteScope(e.target.value as "linked" | "all")
+                    }
+                  >
+                    <option value="linked">仅导出所选账号绑定的线路</option>
+                    <option value="all">导出本机全部静态代理线路</option>
+                  </select>
+                </label>
+              )}
+            </>
           )}
+
           {hasT3Linked && (
             <label className="check-row">
               <input
@@ -2019,55 +2107,73 @@ function ExportModal({
                 onChange={(e) => setDisableT3(e.target.checked)}
               />
               <span>
-                导出后在本机停用对应 T3 实例（推荐：避免两台电脑同时刷新 OAuth
+                导出后在本机停用对应 T3 实例（推荐：避免多端同时刷新 OAuth
                 互踢，需先退出 T3）
               </span>
             </label>
           )}
 
-          <div className="route-fields">
-            <label>
-              迁移加密口令（至少 6 位）
-              <input
-                type="password"
-                autoComplete="new-password"
-                value={passphrase}
-                onChange={(e) => setPassphrase(e.target.value)}
-                required
-              />
-            </label>
-            <label>
-              确认口令
-              <input
-                type="password"
-                autoComplete="new-password"
-                value={confirmPass}
-                onChange={(e) => setConfirmPass(e.target.value)}
-                required
-              />
-            </label>
-          </div>
+          {format === "t3pack" ? (
+            <div className="route-fields">
+              <label>
+                迁移加密口令（至少 6 位）
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={passphrase}
+                  onChange={(e) => setPassphrase(e.target.value)}
+                  required
+                />
+              </label>
+              <label>
+                确认口令
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={confirmPass}
+                  onChange={(e) => setConfirmPass(e.target.value)}
+                  required
+                />
+              </label>
+            </div>
+          ) : (
+            <div className="tip">
+              <CircleAlert />
+              外部格式导出的是明文 OAuth 凭据，便于给 CPA / sub2api / AGY Tool
+              直接使用，请妥善保管并勿上传至公开仓库。
+            </div>
+          )}
 
           <label>
-            保存位置
+            {format === "cpa"
+              ? "导出目标文件夹（将按账号生成独立 .json 文件）"
+              : "保存位置"}
             <div className="file-row">
               <input
                 value={outputPath}
                 onChange={(e) => setOutputPath(e.target.value)}
-                placeholder="请选择 .t3pack 保存路径"
+                placeholder={
+                  format === "cpa"
+                    ? "请选择 CPA auths 等目标文件夹"
+                    : format === "t3pack"
+                      ? "请选择 .t3pack 保存路径"
+                      : "请选择 .json 保存路径"
+                }
                 required
               />
               <button type="button" onClick={() => void pickOutput()}>
                 <FolderOpen />
-                浏览
+                {format === "cpa" ? "选文件夹" : "浏览"}
               </button>
             </div>
           </label>
 
-          <p>
-            使用 Scrypt + AES-256-GCM
-            独立口令加密，不含旧电脑绝对路径，可安全拷贝至新电脑导入。
-          </p>
+          {format === "t3pack" && (
+            <p>
+              使用 Scrypt + AES-256-GCM
+              独立口令加密，不含旧电脑绝对路径，可安全拷贝至新电脑导入。
+            </p>
+          )}
           {error && (
             <div className="warning" role="alert">
               {error}
@@ -2078,7 +2184,15 @@ function ExportModal({
               取消
             </button>
             <button type="submit" className="primary">
-              {working ? "加密导出中…" : "加密导出"}
+              {working
+                ? "导出中…"
+                : format === "t3pack"
+                  ? "加密导出"
+                  : format === "cpa"
+                    ? "导出 CPA 文件"
+                    : format === "sub2api"
+                      ? "导出 sub2api JSON"
+                      : "导出 AGY 列表"}
             </button>
           </div>
         </fieldset>

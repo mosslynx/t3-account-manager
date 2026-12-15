@@ -26,9 +26,10 @@ Windows 本地工具，用于统一管理 Codex 与 Antigravity（AGY）账号�
   - 严格按 T3 Code 源码契约执行：操作前检查 `server-owner.sqlite` 独占锁（需先完全退出 T3 桌面与后台服务），原子写入 `settings.json` 并回读校验，支持「撤销上次 T3 变更」。
   - **加入 / 同步 T3**：Codex 在 `%USERPROFILE%\.codex-profiles\<id>` 写入实文件 `auth.json` 并设置独立 `homePath`；AGY 在 `userdata\providers\antigravity\<sha256(id)>\` 写入实文件 `antigravity-acp\antigravity-oauth-token`、`antigravity-acp\settings.json` 及 `usage-home\.gemini\antigravity-cli\antigravity-oauth-token`（避免符号链接），同时启用 `enabled: true`、`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`，并初始化 `%T3CODE_HOME%\caches\<id>.json` 状态缓存使 T3 启动后即可直接选择模型。
   - **分层删除**：支持「仅从 T3 移除（保留账号库并清理 `projectSettingsOverrides` 残留）」或「彻底删除账号」；默认基础槽位（`codex` / `antigravity`）受保护不可从 T3 删除。
-- **跨电脑导出 / 导入（`.t3pack`）**：
-  - 导出支持勾选账号、**可选同时导出静态代理配置（关联线路或全部线路）**、以及可选导出后停用本机对应 T3 实例（避免两台电脑同时刷新 OAuth 互踢）。迁移包采用 `Scrypt + AES-256-GCM` 独立口令加密，剥离本机绝对路径。
-  - 新电脑导入时先口令解密预览，支持冲突策略（跳过 / 覆盖 / 另存副本），可选合并代理线路（按新电脑 DPAPI 重加密；同出口自动去重，端口占用自动重映射至 `18084–18099` 并自动更新账号绑定），并可一键同步添加到新电脑的 T3 Code。
+- **多格式导出 / 跨电脑迁移**：
+  - **加密迁移包（`.t3pack`）**：支持勾选账号、**可选同时导出静态代理配置（关联线路或全部线路）**、以及可选导出后停用本机对应 T3 实例（避免多端同时刷新 OAuth 互踢）。采用 `Scrypt + AES-256-GCM` 独立口令加密，剥离本机绝对路径。
+  - **外部工具直用格式**：支持一键反向导出为 **CPA (CLIProxyAPI) 独立 JSON 目录（每号一文件）**、**sub2api 批量 JSON（单文件 `accounts[]`）** 与 **AGY Tool 列表 JSON（`[{ email, refresh_token }]`）**，方便直接给 CPA / sub2api / AGY Tool 复用（附明文凭据安全提醒）。
+  - 新电脑导入 `.t3pack` 时先口令解密预览，支持冲突策略（跳过 / 覆盖 / 另存副本），可选合并代理线路（按新电脑 DPAPI 重加密；同出口自动去重，端口占用自动重映射至 `18084–18099` 并自动更新账号绑定），并可一键同步添加到新电脑的 T3 Code。
 
 ## GPT 推理测试
 
@@ -66,7 +67,7 @@ Windows 本地工具，用于统一管理 Codex 与 Antigravity（AGY）账号�
 
 ## 构建与打包安装包
 
-前端位于 `src/`，全部核心逻辑（实例读取、代理绑定、内置 `--bridge` 桥接、DPAPI 账号库、`.t3pack` 加密与用量查询）位于 `src-tauri/src/`。运行 `npm run installer` 可生成标准 Windows NSIS 安装程序（`src-tauri/target/release/bundle/nsis/Account Manager_0.2.7_x64-setup.exe`），运行 `npm run package` 可生成绿色单文件 `src-tauri/target/release/account-manager.exe`。
+前端位于 `src/`，全部核心逻辑（实例读取、代理绑定、内置 `--bridge` 桥接、DPAPI 账号库、`.t3pack` 加密与用量查询）位于 `src-tauri/src/`。运行 `npm run installer` 可生成标准 Windows NSIS 安装程序（`src-tauri/target/release/bundle/nsis/Account Manager_0.2.8_x64-setup.exe`），运行 `npm run package` 可生成绿色单文件 `src-tauri/target/release/account-manager.exe`。
 
     npm run build
     python -X utf8 tools/check_ui.py

@@ -1818,6 +1818,19 @@ pub async fn vault_pick_files(filter: Option<String>) -> Res<Vec<String>> {
 }
 
 #[tauri::command]
+pub async fn vault_pick_folder(title: Option<String>) -> Res<Option<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = run_vault(json!({
+            "action": "pick_folder",
+            "title": title.unwrap_or_else(|| "选择导出文件夹".into()),
+        }))?;
+        Ok(res["path"].as_str().map(str::to_owned))
+    })
+    .await
+    .map_err(|_| "打开文件夹选择器中断")?
+}
+
+#[tauri::command]
 pub async fn vault_export_bundle(
     account_ids: Vec<String>,
     include_routes: bool,
@@ -1861,6 +1874,47 @@ pub async fn vault_export_bundle(
     })
     .await
     .map_err(|_| "导出迁移包中断")?
+}
+
+#[tauri::command]
+pub async fn vault_export_external(
+    format: String,
+    account_ids: Vec<String>,
+    disable_exported_t3: bool,
+    output_path: String,
+) -> Res<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut linked_t3_ids = Vec::new();
+        if disable_exported_t3 {
+            let list = run_vault(json!({"action": "list"}))?;
+            for item in list["accounts"].as_array().into_iter().flatten() {
+                if let (Some(id), Some(t3_id)) =
+                    (item["id"].as_str(), item["t3InstanceId"].as_str())
+                {
+                    if account_ids.iter().any(|x| x == id) && !t3_id.is_empty() {
+                        linked_t3_ids.push(t3_id.to_owned());
+                    }
+                }
+            }
+        }
+        let mut result = run_vault(json!({
+            "action": "export_external",
+            "format": format,
+            "accountIds": account_ids,
+            "outputPath": output_path,
+        }))?;
+        let mut disabled_count = 0usize;
+        if disable_exported_t3 && !linked_t3_ids.is_empty() {
+            let t3_dir = home()?;
+            disabled_count = disable_t3_instances_in(&t3_dir, &linked_t3_ids)?;
+        }
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("disabledT3Count".into(), json!(disabled_count));
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|_| "导出凭据失败")?
 }
 
 #[tauri::command]

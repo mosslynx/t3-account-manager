@@ -17,6 +17,7 @@ use windows_sys::Win32::{
         },
     },
     System::{
+        Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED},
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
             TH32CS_SNAPPROCESS,
@@ -26,9 +27,16 @@ use windows_sys::Win32::{
             PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         },
     },
-    UI::Controls::Dialogs::{
-        GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
-        OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    UI::{
+        Controls::Dialogs::{
+            GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER,
+            OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+            OPENFILENAMEW,
+        },
+        Shell::{
+            SHBrowseForFolderW, SHGetPathFromIDListW, BIF_EDITBOX, BIF_NEWDIALOGSTYLE,
+            BIF_RETURNONLYFSDIRS, BROWSEINFOW,
+        },
     },
 };
 
@@ -243,6 +251,39 @@ pub fn pick_files_dialog(filter: &str) -> Res<Vec<String>> {
         return Ok(Vec::new());
     }
     Ok(parse_multi_file_buf(&file_buf))
+}
+
+pub fn pick_folder_dialog(title: &str) -> Res<Option<String>> {
+    let title_w = to_wide_null(if title.trim().is_empty() {
+        "选择导出文件夹"
+    } else {
+        title
+    });
+    let com_hr = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+    let mut bi: BROWSEINFOW = unsafe { std::mem::zeroed() };
+    bi.lpszTitle = title_w.as_ptr();
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX;
+    let pidl = unsafe { SHBrowseForFolderW(&mut bi) };
+    let mut result = None;
+    if !pidl.is_null() {
+        let mut path_buf = vec![0u16; 32768];
+        let ok = unsafe { SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) };
+        unsafe {
+            CoTaskMemFree(pidl as _);
+        }
+        if ok != FALSE {
+            let len = path_buf.iter().position(|&c| c == 0).unwrap_or(0);
+            if len > 0 {
+                result = Some(String::from_utf16_lossy(&path_buf[..len]));
+            }
+        }
+    }
+    if com_hr >= 0 {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    Ok(result)
 }
 
 pub fn process_exe_path(pid: u32) -> Option<PathBuf> {

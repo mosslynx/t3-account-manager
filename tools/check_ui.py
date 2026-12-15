@@ -134,6 +134,11 @@ with sync_playwright() as pw:
    vaultEvents.push('export:'+args.includeRoutes+':'+args.accountIds.length);
    return {path:args.outputPath,accountCount:args.accountIds.length,routeCount:args.includeRoutes?2:0,disabledT3Count:0};
  }
+ if(cmd==='vault_export_external'){
+   vaultEvents.push('export_ext:'+args.format+':'+args.accountIds.length);
+   return {format:args.format,path:args.outputPath,exportedCount:args.accountIds.length,skippedCount:0,files:['codex-demo.json'],disabledT3Count:0};
+ }
+ if(cmd==='vault_pick_folder')return 'C:/temp/cpa-auths';
  if(cmd==='vault_inspect_bundle'){
    return {exportedAt:1734150000,accounts:[{id:'codex_imp',driver:'codex',name:'新电脑 Codex',routeKey:'codex',hint:'im***@ex***.com',conflict:'none',existingId:'',existingName:''}],routes:[{key:'codex',mappedKey:'extra-18084',localPort:18084,host:'198.51.100.77',port:443,conflict:'port_taken'}]};
  }
@@ -462,6 +467,14 @@ with sync_playwright() as pw:
     L(".dialog").get_by_role("button", name="加密导出", exact=True).click()
     L(".dialog").wait_for(state="hidden")
     assert p.evaluate("vaultEvents.includes('export:true:4')")
+    # Export external CPA directory format (folder picker + plaintext warning, no passphrase)
+    L(".vault-banner").get_by_role("button", name="导出", exact=True).click()
+    L(".dialog select").nth(0).select_option("cpa")
+    L(".dialog").get_by_role("button", name="选文件夹", exact=True).click()
+    p.wait_for_function("document.querySelector('.dialog .file-row input')?.value === 'C:/temp/cpa-auths'")
+    L(".dialog").get_by_role("button", name="导出 CPA 文件", exact=True).click()
+    L(".dialog").wait_for(state="hidden")
+    assert p.evaluate("vaultEvents.includes('export_ext:cpa:4')")
     # Import bundle with preview & route remapping
     L(".vault-banner").get_by_role("button", name="导入", exact=True).click()
     L(".dialog .file-row input").fill("C:\\temp\\out.t3pack")
