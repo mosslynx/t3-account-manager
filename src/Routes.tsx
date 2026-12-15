@@ -21,6 +21,10 @@ export type EnvStatus = {
   t3Found: boolean;
   t3Resolved: string | null;
   curlFound: boolean;
+  chromeFound?: boolean;
+  chromeResolved?: string | null;
+  edgeFound?: boolean;
+  edgeResolved?: string | null;
 };
 
 export type Route = {

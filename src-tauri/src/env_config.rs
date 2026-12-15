@@ -217,6 +217,50 @@ pub fn resolve_curl_exe() -> Res<PathBuf> {
     Err("找不到系统 curl.exe".into())
 }
 
+fn find_browser_exe(exe_name: &str, candidates: &[(&str, &str)]) -> Option<PathBuf> {
+    for (env_key, rel) in candidates {
+        if let Some(base) = env::var_os(env_key) {
+            let p = PathBuf::from(base).join(rel);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let paths = env::var_os("PATH").unwrap_or_default();
+    for dir in env::split_paths(&paths).filter(|p| p.is_absolute()) {
+        let p = dir.join(exe_name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn resolve_chrome_exe() -> Option<PathBuf> {
+    find_browser_exe(
+        "chrome.exe",
+        &[
+            ("ProgramFiles", r"Google\Chrome\Application\chrome.exe"),
+            ("ProgramFiles(x86)", r"Google\Chrome\Application\chrome.exe"),
+            ("LOCALAPPDATA", r"Google\Chrome\Application\chrome.exe"),
+        ],
+    )
+}
+
+pub fn resolve_edge_exe() -> Option<PathBuf> {
+    find_browser_exe(
+        "msedge.exe",
+        &[
+            (
+                "ProgramFiles(x86)",
+                r"Microsoft\Edge\Application\msedge.exe",
+            ),
+            ("ProgramFiles", r"Microsoft\Edge\Application\msedge.exe"),
+            ("LOCALAPPDATA", r"Microsoft\Edge\Application\msedge.exe"),
+        ],
+    )
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvStatus {
@@ -229,6 +273,10 @@ pub struct EnvStatus {
     pub t3_found: bool,
     pub t3_resolved: Option<String>,
     pub curl_found: bool,
+    pub chrome_found: bool,
+    pub chrome_resolved: Option<String>,
+    pub edge_found: bool,
+    pub edge_resolved: Option<String>,
 }
 
 pub fn inspect_env() -> EnvStatus {
@@ -243,6 +291,8 @@ pub fn inspect_env() -> EnvStatus {
     let t3_found = t3_root
         .as_ref()
         .is_some_and(|r| r.join("userdata/settings.json").is_file());
+    let chrome = resolve_chrome_exe();
+    let edge = resolve_edge_exe();
     EnvStatus {
         config,
         front_reachable,
@@ -253,6 +303,10 @@ pub fn inspect_env() -> EnvStatus {
         t3_found,
         t3_resolved: t3_root.map(|p| p.to_string_lossy().into_owned()),
         curl_found: resolve_curl_exe().is_ok(),
+        chrome_found: chrome.is_some(),
+        chrome_resolved: chrome.map(|p| p.to_string_lossy().into_owned()),
+        edge_found: edge.is_some(),
+        edge_resolved: edge.map(|p| p.to_string_lossy().into_owned()),
     }
 }
 

@@ -239,6 +239,10 @@ fn read_owned_bridge(root: &Path) -> Option<BridgePidInfo> {
 }
 
 fn stop_legacy_mihomo_bridge(root: &Path) {
+    // Only legacy v0.1 verge-mihomo creates cache.db inside the routes directory.
+    if !root.join("cache.db").exists() {
+        return;
+    }
     let pids = find_pids_by_exe_name("verge-mihomo.exe");
     if pids.is_empty() {
         return;
@@ -249,7 +253,7 @@ fn stop_legacy_mihomo_bridge(root: &Path) {
     }
     let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
         .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
-    let Ok(out) = Command::new(ps)
+    let Ok(mut child) = Command::new(ps)
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -260,8 +264,25 @@ fn stop_legacy_mihomo_bridge(root: &Path) {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
     else {
+        return;
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() < Duration::from_secs(3) => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
+    let Ok(out) = child.wait_with_output() else {
         return;
     };
     let text = String::from_utf8_lossy(&out.stdout);

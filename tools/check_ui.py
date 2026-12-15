@@ -21,7 +21,7 @@ with sync_playwright() as pw:
    {id:'codex_studio',driver:'codex',name:'Studio Alpha',routeKey:'codex',t3InstanceId:'',hint:'st***@ex***.com',identity:'codex:2',fingerprint:'fp2',createdAt:1,updatedAt:1,localActive:false},
    {id:'agy_main',driver:'antigravity',name:'Antigravity 主号',routeKey:'antigravity',t3InstanceId:'a4',hint:'ag***@gm***.com',identity:'agy:1',fingerprint:'fp3',createdAt:1,updatedAt:1,localActive:false}
  ];
- window.envState={config:{proxyMode:'front',frontProxy:'http://127.0.0.1:7897',codexPath:'',agyPath:'',t3Home:''},frontReachable:true,codexFound:true,codexResolved:'C:\\bin\\codex.exe',agyFound:true,agyResolved:'C:\\bin\\agy.exe',t3Found:true,t3Resolved:'C:\\Users\\demo\\.t3',curlFound:true};
+ window.envState={config:{proxyMode:'front',frontProxy:'http://127.0.0.1:7897',codexPath:'',agyPath:'',t3Home:''},frontReachable:true,codexFound:true,codexResolved:'C:\\bin\\codex.exe',agyFound:true,agyResolved:'C:\\bin\\agy.exe',t3Found:true,t3Resolved:'C:\\Users\\demo\\.t3',curlFound:true,chromeFound:true,chromeResolved:'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',edgeFound:true,edgeResolved:'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'};
  window.vaultEvents=[];
  const vaultPayload=()=>({
    revision:'v'+vaultAccounts.length,
@@ -77,6 +77,26 @@ with sync_playwright() as pw:
    return {...vaultPayload(),importedIds:args.filePaths.map((_,i)=>'batch_'+i),fileCount:args.filePaths.length,skippedCount:0,failedFiles:[]};
  }
  if(cmd==='vault_pick_files')return ['C:\\temp\\cpa1.json','C:\\temp\\cpa2.json'];
+ if(cmd==='vault_login_start'){
+   window.loginPollCount=0;
+   vaultEvents.push('loginstart:'+args.driver+':'+args.browserMode+':'+args.routeKey);
+   return {sessionId:'sess-1',status:'waiting',authUrl:'https://accounts.google.com/o/oauth2/auth?mock=1',needsCode:args.driver==='antigravity',browserMode:args.browserMode,proxyAddress:args.routeKey?'http://127.0.0.1:18082':''};
+ }
+ if(cmd==='vault_login_submit_code'){
+   vaultEvents.push('logincode:'+args.code);
+   window.loginCodeDone=true;
+   return null;
+ }
+ if(cmd==='vault_login_poll'){
+   window.loginPollCount=(window.loginPollCount||0)+1;
+   if(window.loginCodeDone){
+     window.loginCodeDone=false;
+     vaultAccounts.push({id:'agy_iso',driver:'antigravity',name:'隔离登录号',routeKey:'antigravity',t3InstanceId:'',hint:'is***@gm***.com',identity:'agy:iso',fingerprint:'fpiso',createdAt:4,updatedAt:4,localActive:false});
+     return {status:'completed',vault:vaultPayload()};
+   }
+   return {status:'waiting',needsCode:true,authUrl:'https://accounts.google.com/o/oauth2/auth?mock=1'};
+ }
+ if(cmd==='vault_login_cancel'){ vaultEvents.push('logincancel:'+args.sessionId); return null; }
  if(cmd==='vault_batch_set_route'){
    let updated=0, syncedT3=0;
    for(const a of vaultAccounts){
@@ -452,6 +472,20 @@ with sync_playwright() as pw:
     L(".dialog").wait_for(state="hidden")
     assert p.evaluate("vaultEvents.includes('import:true:skip')")
     assert L(".vault-list article").count() == 5
+    # Test isolated browser login flow (AGY with Edge + static route + code submission)
+    L(".vault-banner").get_by_role("button", name="新增账号", exact=True).click()
+    L(".dialog select").nth(0).select_option("antigravity")
+    L(".dialog input").nth(0).fill("隔离登录号")
+    L(".dialog select").nth(1).select_option("antigravity")
+    L(".dialog select").nth(2).select_option("edge")
+    L(".dialog").get_by_role("button", name="用独立 Edge 登录", exact=True).click()
+    L(".login-session-head").wait_for()
+    assert "18082" in L(".login-session-head").inner_text()
+    L(".login-code-box input").fill("mock-auth-code-123")
+    L(".login-code-box").get_by_role("button", name="提交授权码", exact=True).click()
+    L(".dialog").wait_for(state="hidden")
+    assert p.evaluate("vaultEvents.includes('loginstart:antigravity:edge:antigravity') && vaultEvents.includes('logincode:mock-auth-code-123')")
+    assert L(".vault-list article").count() == 6
     # Verify 920x650 viewport has no horizontal overflow AND no row wrapping on Accounts tab
     p.set_viewport_size({"width": 920, "height": 650})
     assert L(".workspace").evaluate("el=>el.scrollWidth<=el.clientWidth")

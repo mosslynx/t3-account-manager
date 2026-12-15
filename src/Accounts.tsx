@@ -4,7 +4,9 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   Check,
   CircleAlert,
+  Copy,
   Download,
+  ExternalLink,
   FolderOpen,
   KeyRound,
   Network,
@@ -20,7 +22,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { routeName, type Routes } from "./Routes";
+import { routeName, type EnvStatus, type Routes } from "./Routes";
 
 export type VaultAccount = {
   id: string;
@@ -95,6 +97,7 @@ function useEscapeClose(enabled: boolean, close: () => void) {
 export function AccountsPanel({
   vault,
   routes,
+  envStatus,
   t3Ids,
   hidden,
   busy,
@@ -106,6 +109,7 @@ export function AccountsPanel({
 }: {
   vault: VaultState | null;
   routes: Routes | null;
+  envStatus: EnvStatus | null;
   t3Ids: Set<string>;
   hidden: boolean;
   busy: boolean;
@@ -632,6 +636,7 @@ export function AccountsPanel({
         createPortal(
           <AddAccountModal
             routes={routes}
+            envStatus={envStatus}
             busy={disabled}
             close={() => setModal(() => setAddOpen(false), false)}
             onDone={async (next, msg) => {
@@ -771,13 +776,24 @@ export function AccountsPanel({
   );
 }
 
+type LoginSessionInfo = {
+  sessionId: string;
+  status: string;
+  authUrl: string;
+  needsCode: boolean;
+  browserMode: "chrome" | "edge";
+  proxyAddress: string;
+};
+
 function AddAccountModal({
   routes,
+  envStatus,
   busy,
   close,
   onDone,
 }: {
   routes: Routes | null;
+  envStatus: EnvStatus | null;
   busy: boolean;
   close: () => void;
   onDone: (next: VaultState, msg: string) => Promise<void>;
@@ -786,14 +802,141 @@ function AddAccountModal({
   const [driver, setDriver] = useState<"codex" | "antigravity">("codex");
   const [name, setName] = useState("");
   const [routeKey, setRouteKey] = useState("");
+  const [browserMode, setBrowserMode] = useState<"chrome" | "edge" | "system">(
+    () =>
+      envStatus?.chromeFound
+        ? "chrome"
+        : envStatus?.edgeFound !== false
+          ? "edge"
+          : "system",
+  );
+  const [loginSession, setLoginSession] = useState<LoginSessionInfo | null>(
+    null,
+  );
+  const [authCode, setAuthCode] = useState("");
+  const [codeSubmitting, setCodeSubmitting] = useState(false);
+  const [codeSubmitted, setCodeSubmitted] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState(false);
   const [filePath, setFilePath] = useState("");
   const [filePaths, setFilePaths] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
-  useEscapeClose(!submitting && !busy, close);
+
+  useEscapeClose(!submitting && !busy && !loginSession, close);
+
+  const sessionIdRef = useRef<string | null>(null);
+  sessionIdRef.current = loginSession?.sessionId ?? null;
+
+  useEffect(() => {
+    return () => {
+      if (sessionIdRef.current) {
+        void invoke("vault_login_cancel", {
+          sessionId: sessionIdRef.current,
+        }).catch(() => {});
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!loginSession) return;
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await invoke<{
+          status: "waiting" | "completed" | "error" | "cancelled";
+          vault?: VaultState;
+          error?: string;
+        }>("vault_login_poll", { sessionId: loginSession.sessionId });
+        if (cancelled) return;
+        if (res.status === "completed" && res.vault) {
+          sessionIdRef.current = null;
+          setLoginSession(null);
+          const bLabel =
+            loginSession.browserMode === "chrome" ? "独立 Chrome" : "独立 Edge";
+          await onDone(
+            res.vault,
+            `已通过${bLabel}完成登录并加密入库「${name.trim()}」，临时浏览器目录已自动清理。`,
+          );
+        } else if (res.status === "error") {
+          sessionIdRef.current = null;
+          setLoginSession(null);
+          setCodeSubmitted(false);
+          setError(res.error || "登录未完成或已取消");
+        } else if (res.status === "cancelled") {
+          sessionIdRef.current = null;
+          setLoginSession(null);
+        }
+      } catch (e) {
+        if (!cancelled) {
+          sessionIdRef.current = null;
+          setLoginSession(null);
+          setError(String(e));
+        }
+      }
+    }, 700);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [loginSession, name, onDone]);
 
   const multiSelected = filePaths.length > 1;
   const baseName = (p: string) => p.split(/[\\/]/).pop() || p;
+  const chromeMissing = envStatus !== null && envStatus.chromeFound === false;
+  const edgeMissing = envStatus !== null && envStatus.edgeFound === false;
+
+  async function cancelLogin(closeAfter: boolean) {
+    const sid = loginSession?.sessionId;
+    sessionIdRef.current = null;
+    setLoginSession(null);
+    setAuthCode("");
+    setCodeSubmitted(false);
+    setCopiedUrl(false);
+    if (sid) {
+      await invoke("vault_login_cancel", { sessionId: sid }).catch(() => {});
+    }
+    if (closeAfter) close();
+  }
+
+  async function submitAuthCode() {
+    if (!loginSession || codeSubmitting || !authCode.trim()) return;
+    setCodeSubmitting(true);
+    setError("");
+    try {
+      await invoke("vault_login_submit_code", {
+        sessionId: loginSession.sessionId,
+        code: authCode.trim(),
+      });
+      setCodeSubmitted(true);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setCodeSubmitting(false);
+    }
+  }
+
+  async function reopenBrowser() {
+    if (!loginSession) return;
+    setError("");
+    try {
+      await invoke("vault_login_reopen_browser", {
+        sessionId: loginSession.sessionId,
+      });
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function copyAuthUrl() {
+    if (!loginSession?.authUrl) return;
+    try {
+      await navigator.clipboard.writeText(loginSession.authUrl);
+      setCopiedUrl(true);
+      window.setTimeout(() => setCopiedUrl(false), 1800);
+    } catch {
+      setError("复制失败，请点击「重新打开浏览器」");
+    }
+  }
 
   async function pickFiles() {
     try {
@@ -814,7 +957,7 @@ function AddAccountModal({
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (submitting || busy) return;
+    if (submitting || busy || loginSession) return;
     if (mode === "file" && !multiSelected && !filePath.trim()) {
       setError("请选择至少一个凭据文件");
       return;
@@ -822,6 +965,18 @@ function AddAccountModal({
     setSubmitting(true);
     setError("");
     try {
+      if (mode === "login" && browserMode !== "system") {
+        const started = await invoke<LoginSessionInfo>("vault_login_start", {
+          driver,
+          name: name.trim(),
+          routeKey,
+          browserMode,
+        });
+        setAuthCode("");
+        setCodeSubmitted(false);
+        setLoginSession(started);
+        return;
+      }
       const next =
         mode === "login"
           ? await invoke<VaultState>("vault_login_new", {
@@ -898,146 +1053,258 @@ function AddAccountModal({
             type="button"
             aria-label="关闭"
             disabled={submitting}
-            onClick={close}
+            onClick={() =>
+              loginSession ? void cancelLogin(true) : close()
+            }
           >
             <X />
           </button>
         </header>
-        <fieldset disabled={submitting || busy}>
-          <div className="mode-switch">
-            <button
-              type="button"
-              aria-pressed={mode === "login"}
-              onClick={() => {
-                setMode("login");
-                setError("");
-              }}
-            >
-              启动 CLI 登录
-            </button>
-            <button
-              type="button"
-              aria-pressed={mode === "file"}
-              onClick={() => {
-                setMode("file");
-                setError("");
-              }}
-            >
-              导入凭据文件
-            </button>
-          </div>
-          <label>
-            账号类型
-            <select
-              value={driver}
-              onChange={(e) =>
-                setDriver(e.target.value as "codex" | "antigravity")
-              }
-            >
-              <option value="codex">Codex</option>
-              <option value="antigravity">Antigravity (AGY)</option>
-            </select>
-          </label>
-          <label>
-            显示名称
-            {mode === "file"
-              ? multiSelected
-                ? "（多文件导入自动读取各凭据邮箱/名称）"
-                : "（可选，留空自动使用邮箱）"
-              : ""}
-            <input
-              value={multiSelected ? "" : name}
-              onChange={(e) => setName(e.target.value)}
-              disabled={mode === "file" && multiSelected}
-              placeholder={
-                mode === "file"
-                  ? multiSelected
-                    ? "多文件批量导入将自动使用各文件中的名称或邮箱"
-                    : "留空则自动读取凭据中的邮箱"
-                  : "例如：工作账号 · 01"
-              }
-              maxLength={80}
-              required={mode === "login"}
-            />
-          </label>
-          <label>
-            绑定静态线路（可选）
-            <select
-              value={routeKey}
-              onChange={(e) => setRouteKey(e.target.value)}
-            >
-              <option value="">暂不指定线路</option>
-              {routes?.items.map((r) => (
-                <option key={r.key} value={r.key}>
-                  {routeName(r)} · {r.host}:{r.port}
-                </option>
-              ))}
-            </select>
-          </label>
-          {mode === "file" && (
-            <label>
-              凭据文件路径（支持多选，原生 / sub2api / CPA / AGY 列表）
-              <div className="file-row">
-                <input
-                  value={
-                    multiSelected
-                      ? `已选 ${filePaths.length} 个文件：${filePaths
-                          .slice(0, 3)
-                          .map(baseName)
-                          .join("、")}${filePaths.length > 3 ? " …" : ""}`
-                      : filePath
-                  }
-                  readOnly={multiSelected}
-                  onChange={(e) => {
-                    setFilePath(e.target.value);
-                    setFilePaths(e.target.value.trim() ? [e.target.value] : []);
-                  }}
-                  placeholder="请选择一个或多个凭据文件"
-                  required={!multiSelected}
-                />
-                {multiSelected && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setFilePaths([]);
-                      setFilePath("");
-                    }}
-                  >
-                    清空
-                  </button>
-                )}
-                <button type="button" onClick={() => void pickFiles()}>
-                  <FolderOpen />
-                  浏览（可多选）
-                </button>
+        {loginSession ? (
+          <div className="login-session-box">
+            <div className="login-session-head">
+              <RefreshCw className="spin" />
+              <div>
+                <strong>
+                  已启动独立{" "}
+                  {loginSession.browserMode === "chrome" ? "Chrome" : "Edge"}{" "}
+                  洁净实例
+                </strong>
+                <small>
+                  {loginSession.proxyAddress
+                    ? `浏览器与 CLI 全程走静态代理 ${loginSession.proxyAddress}`
+                    : "未指定静态线路（当前走系统/直连网络）"}
+                </small>
               </div>
-            </label>
-          )}
-          <p>
-            {mode === "login"
-              ? "程序将在干净的临时目录注入所选代理并启动登录流程（AGY 自动启用文件存储模式），登录成功后立即加密入库并清理临时目录。"
-              : "支持一次多选多个独立 JSON 文件，也支持单个批量导出文件（sub2api、CPA、AGY Tool JSON 列表及原生凭据），自动识别 Codex / AGY 平台、无损转换并按账号去重。"}
-          </p>
-          {error && (
-            <div className="warning" role="alert">
-              {error}
             </div>
-          )}
-          <div className="actions">
-            <button type="button" onClick={close}>
-              取消
-            </button>
-            <button type="submit" className="primary">
-              {submitting
-                ? mode === "login"
-                  ? "等待登录完成…"
-                  : "导入中…"
-                : mode === "login"
-                  ? "启动登录"
-                  : "验证并入库"}
-            </button>
+            <div className="login-session-tools">
+              <button type="button" onClick={() => void reopenBrowser()}>
+                <ExternalLink size={14} />
+                重新打开独立浏览器
+              </button>
+              <button type="button" onClick={() => void copyAuthUrl()}>
+                <Copy size={14} />
+                {copiedUrl ? "已复制链接" : "复制登录链接"}
+              </button>
+            </div>
+            {loginSession.needsCode ? (
+              <div className="login-code-box">
+                <label>
+                  在独立浏览器完成 Google 授权后，粘贴页面授权码或完整回调 URL
+                  <div className="file-row">
+                    <input
+                      value={authCode}
+                      onChange={(e) => setAuthCode(e.target.value)}
+                      placeholder="粘贴授权码或 https://antigravity.google/oauth-callback?..."
+                      disabled={codeSubmitting || codeSubmitted}
+                    />
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={
+                        codeSubmitting || codeSubmitted || !authCode.trim()
+                      }
+                      onClick={() => void submitAuthCode()}
+                    >
+                      {codeSubmitted
+                        ? "校验中…"
+                        : codeSubmitting
+                          ? "提交中…"
+                          : "提交授权码"}
+                    </button>
+                  </div>
+                </label>
+              </div>
+            ) : (
+              <p>
+                请在弹出的独立浏览器中完成登录；授权后会自动回调本地端口并加密入库，随后自动关闭并清理临时浏览器目录。
+              </p>
+            )}
+            {error && (
+              <div className="warning" role="alert">
+                {error}
+              </div>
+            )}
+            <div className="actions">
+              <button
+                type="button"
+                className="danger-solid"
+                onClick={() => void cancelLogin(false)}
+              >
+                取消登录
+              </button>
+            </div>
           </div>
-        </fieldset>
+        ) : (
+          <fieldset disabled={submitting || busy}>
+            <div className="mode-switch">
+              <button
+                type="button"
+                aria-pressed={mode === "login"}
+                onClick={() => {
+                  setMode("login");
+                  setError("");
+                }}
+              >
+                启动 CLI 登录
+              </button>
+              <button
+                type="button"
+                aria-pressed={mode === "file"}
+                onClick={() => {
+                  setMode("file");
+                  setError("");
+                }}
+              >
+                导入凭据文件
+              </button>
+            </div>
+            <label>
+              账号类型
+              <select
+                value={driver}
+                onChange={(e) =>
+                  setDriver(e.target.value as "codex" | "antigravity")
+                }
+              >
+                <option value="codex">Codex</option>
+                <option value="antigravity">Antigravity (AGY)</option>
+              </select>
+            </label>
+            <label>
+              显示名称
+              {mode === "file"
+                ? multiSelected
+                  ? "（多文件导入自动读取各凭据邮箱/名称）"
+                  : "（可选，留空自动使用邮箱）"
+                : ""}
+              <input
+                value={multiSelected ? "" : name}
+                onChange={(e) => setName(e.target.value)}
+                disabled={mode === "file" && multiSelected}
+                placeholder={
+                  mode === "file"
+                    ? multiSelected
+                      ? "多文件批量导入将自动使用各文件中的名称或邮箱"
+                      : "留空则自动读取凭据中的邮箱"
+                    : "例如：工作账号 · 01"
+                }
+                maxLength={80}
+                required={mode === "login"}
+              />
+            </label>
+            <label>
+              绑定静态线路（可选）
+              <select
+                value={routeKey}
+                onChange={(e) => setRouteKey(e.target.value)}
+              >
+                <option value="">暂不指定线路</option>
+                {routes?.items.map((r) => (
+                  <option key={r.key} value={r.key}>
+                    {routeName(r)} · {r.host}:{r.port}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {mode === "login" && (
+              <label>
+                登录浏览器（独立实例防多账号串号）
+                <select
+                  value={browserMode}
+                  onChange={(e) =>
+                    setBrowserMode(
+                      e.target.value as "chrome" | "edge" | "system",
+                    )
+                  }
+                >
+                  <option value="chrome" disabled={chromeMissing}>
+                    独立洁净 Chrome
+                    {chromeMissing ? "（未检测到）" : "（全新临时配置 · 推荐）"}
+                  </option>
+                  <option value="edge" disabled={edgeMissing}>
+                    独立洁净 Edge
+                    {edgeMissing ? "（未检测到）" : "（全新临时配置 · 系统自带）"}
+                  </option>
+                  <option value="system">系统默认浏览器（传统方式）</option>
+                </select>
+              </label>
+            )}
+            {mode === "file" && (
+              <label>
+                凭据文件路径（支持多选，原生 / sub2api / CPA / AGY 列表）
+                <div className="file-row">
+                  <input
+                    value={
+                      multiSelected
+                        ? `已选 ${filePaths.length} 个文件：${filePaths
+                            .slice(0, 3)
+                            .map(baseName)
+                            .join("、")}${filePaths.length > 3 ? " …" : ""}`
+                        : filePath
+                    }
+                    readOnly={multiSelected}
+                    onChange={(e) => {
+                      setFilePath(e.target.value);
+                      setFilePaths(
+                        e.target.value.trim() ? [e.target.value] : [],
+                      );
+                    }}
+                    placeholder="请选择一个或多个凭据文件"
+                    required={!multiSelected}
+                  />
+                  {multiSelected && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFilePaths([]);
+                        setFilePath("");
+                      }}
+                    >
+                      清空
+                    </button>
+                  )}
+                  <button type="button" onClick={() => void pickFiles()}>
+                    <FolderOpen />
+                    浏览（可多选）
+                  </button>
+                </div>
+              </label>
+            )}
+            <p>
+              {mode === "login"
+                ? browserMode !== "system"
+                  ? routeKey
+                    ? "将启动全新临时浏览器（零 Cookie / 历史），并让浏览器与 CLI 全程走所选静态线路出口 IP；登录完成后自动加密入库并清理临时目录。"
+                    : "将启动全新临时浏览器（零 Cookie / 历史，避免「设备登录账号过多」）；建议同时绑定静态线路，确保登录与使用出口 IP 一致。"
+                  : "程序将在干净的临时目录注入所选代理并启动登录流程（AGY 自动启用文件存储模式），登录成功后立即加密入库并清理临时目录。"
+                : "支持一次多选多个独立 JSON 文件，也支持单个批量导出文件（sub2api、CPA、AGY Tool JSON 列表及原生凭据），自动识别 Codex / AGY 平台、无损转换并按账号去重。"}
+            </p>
+            {error && (
+              <div className="warning" role="alert">
+                {error}
+              </div>
+            )}
+            <div className="actions">
+              <button type="button" onClick={close}>
+                取消
+              </button>
+              <button type="submit" className="primary">
+                {submitting
+                  ? mode === "login"
+                    ? "正在启动登录…"
+                    : "导入中…"
+                  : mode === "login"
+                    ? browserMode === "chrome"
+                      ? "用独立 Chrome 登录"
+                      : browserMode === "edge"
+                        ? "用独立 Edge 登录"
+                        : "启动登录"
+                    : "验证并入库"}
+              </button>
+            </div>
+          </fieldset>
+        )}
       </form>
     </div>
   );

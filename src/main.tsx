@@ -428,6 +428,7 @@ function App() {
           <AccountsPanel
             vault={vault}
             routes={routes}
+            envStatus={envStatus}
             t3Ids={new Set(instances.map((a) => a.id))}
             hidden={hidden}
             busy={busy}

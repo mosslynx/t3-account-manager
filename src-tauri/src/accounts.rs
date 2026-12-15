@@ -10,12 +10,13 @@ use serde_json::{json, Value};
 use std::{
     env,
     fs::{self, OpenOptions},
-    io::{ErrorKind, Write},
-    os::windows::fs::OpenOptionsExt,
+    io::{BufRead, BufReader, ErrorKind, Write},
+    os::windows::{fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{Arc, Mutex, OnceLock},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
 
@@ -886,6 +887,505 @@ pub async fn vault_login_new(driver: String, name: String, route_key: String) ->
     .map_err(|_| "登录任务中断")?
 }
 
+struct ActiveLoginSession {
+    id: String,
+    driver: String,
+    name: String,
+    route_key: String,
+    browser_exe: PathBuf,
+    proxy: Option<String>,
+    cli_dir: PathBuf,
+    browser_dir: PathBuf,
+    cli_child: Child,
+    cli_stdin: Option<ChildStdin>,
+    browser_pids: Vec<u32>,
+    auth_url: Arc<Mutex<Option<String>>>,
+    last_error: Arc<Mutex<String>>,
+    needs_code: bool,
+    started_at: Instant,
+}
+
+impl ActiveLoginSession {
+    fn cleanup(&mut self) {
+        let _ = self.cli_child.kill();
+        let _ = self.cli_child.wait();
+        for pid in self.browser_pids.drain(..) {
+            let _ = crate::win32::terminate_pid(pid, 2000);
+        }
+        // Best-effort cleanup; browser child processes may release locks slightly asynchronously.
+        for _ in 0..4 {
+            let _ = fs::remove_dir_all(&self.cli_dir);
+            let _ = fs::remove_dir_all(&self.browser_dir);
+            if !self.cli_dir.exists() && !self.browser_dir.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+    }
+}
+
+static LOGIN_SESSION: OnceLock<Mutex<Option<ActiveLoginSession>>> = OnceLock::new();
+
+fn login_slot() -> &'static Mutex<Option<ActiveLoginSession>> {
+    LOGIN_SESSION.get_or_init(|| Mutex::new(None))
+}
+
+fn strip_ansi(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ('@'..='~').contains(&ch) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub fn extract_oauth_url(line: &str) -> Option<String> {
+    let clean = strip_ansi(line);
+    for token in clean.split_whitespace() {
+        let trimmed = token
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';'));
+        if (trimmed.starts_with("https://auth.openai.com/")
+            || trimmed.starts_with("https://accounts.google.com/"))
+            && trimmed.len() > 28
+        {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+pub fn build_isolated_browser_args(
+    profile_dir: &Path,
+    proxy: Option<&str>,
+    url: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        format!("--user-data-dir={}", profile_dir.to_string_lossy()),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        "--disable-default-apps".into(),
+        "--disable-sync".into(),
+        "--disable-extensions".into(),
+        "--new-window".into(),
+    ];
+    if let Some(addr) = proxy.filter(|s| !s.trim().is_empty()) {
+        args.push(format!("--proxy-server={}", addr.trim()));
+        args.push("--proxy-bypass-list=localhost;127.0.0.1;::1".into());
+    }
+    args.push(url.to_owned());
+    args
+}
+
+fn cleanup_stale_login_dirs(tmp_root: &Path) {
+    let Ok(entries) = fs::read_dir(tmp_root) else {
+        return;
+    };
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(600))
+        .unwrap_or(UNIX_EPOCH);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if !name.starts_with("login-") {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|t| t < cutoff)
+            .unwrap_or(false);
+        if old {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn spawn_isolated_browser(
+    browser_exe: &Path,
+    profile_dir: &Path,
+    proxy: Option<&str>,
+    url: &str,
+) -> Res<u32> {
+    fs::create_dir_all(profile_dir).map_err(|_| "无法创建独立浏览器临时目录")?;
+    let args = build_isolated_browser_args(profile_dir, proxy, url);
+    let child = Command::new(browser_exe)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "无法启动独立浏览器，请检查 Chrome / Edge 安装")?;
+    Ok(child.id())
+}
+
+#[tauri::command]
+pub async fn vault_login_start(
+    driver: String,
+    name: String,
+    route_key: String,
+    browser_mode: String,
+) -> Res<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !matches!(driver.as_str(), "codex" | "antigravity") {
+            return Err("不支持的登录类型".into());
+        }
+        if name.trim().is_empty() {
+            return Err("请先填写账号名称".into());
+        }
+        let browser_exe = match browser_mode.as_str() {
+            "chrome" => env_config::resolve_chrome_exe()
+                .ok_or("未检测到本机 Google Chrome，请改选 Edge 或系统默认浏览器")?,
+            "edge" => env_config::resolve_edge_exe()
+                .ok_or("未检测到本机 Microsoft Edge，请改选 Chrome 或系统默认浏览器")?,
+            _ => return Err("不支持的独立浏览器类型".into()),
+        };
+
+        let proxy = route_key_to_proxy(&route_key);
+        if let Some(ref addr) = proxy {
+            probe(addr)?;
+        }
+
+        // Clean any previous abandoned session first
+        if let Ok(mut guard) = login_slot().lock() {
+            if let Some(mut prev) = guard.take() {
+                prev.cleanup();
+            }
+        }
+
+        let tmp_root = env_config::app_root()?.join("tmp");
+        let _ = fs::create_dir_all(&tmp_root);
+        cleanup_stale_login_dirs(&tmp_root);
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let session_id = format!("login-{stamp}");
+        let cli_dir = tmp_root.join(format!("{session_id}-cli"));
+        let browser_dir = tmp_root.join(format!("{session_id}-browser"));
+        fs::create_dir_all(&cli_dir).map_err(|_| "无法创建隔离登录目录")?;
+        fs::create_dir_all(&browser_dir).map_err(|_| "无法创建独立浏览器目录")?;
+
+        let needs_code = driver == "antigravity";
+        let mut cmd = if driver == "codex" {
+            let mut c = Command::new(codex_exe()?);
+            c.current_dir(&cli_dir)
+                .env("CODEX_HOME", &cli_dir)
+                .env("NO_BROWSER", "1")
+                .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
+                .args(["-c", "cli_auth_credentials_store=\"file\"", "login"]);
+            c
+        } else {
+            let agy = env_config::resolve_agy_exe(&env_config::load())?;
+            let mut c = Command::new(agy);
+            c.current_dir(&cli_dir)
+                .env("HOME", &cli_dir)
+                .env("USERPROFILE", &cli_dir)
+                .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
+                .env("NO_BROWSER", "1")
+                .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+                .env("AGY_ACP_FORCE_FILE_TOKEN_STORAGE", "1")
+                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+                .env_remove("GEMINI_HOME")
+                .args(["login", "--no-browser"]);
+            c
+        };
+        if let Some(ref addr) = proxy {
+            for key in KEYS {
+                cmd.env(key, addr);
+            }
+            cmd.env("NO_PROXY", "localhost,127.0.0.1,::1");
+        }
+        cmd.creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|_| "无法启动登录 CLI，请检查本机安装")?;
+        let cli_stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let auth_url: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let last_error: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+
+        let spawn_reader = |pipe: Option<Box<dyn std::io::Read + Send>>,
+                            url_ref: Arc<Mutex<Option<String>>>,
+                            err_ref: Arc<Mutex<String>>| {
+            let Some(reader) = pipe else {
+                return;
+            };
+            thread::spawn(move || {
+                let buf = BufReader::new(reader);
+                for line in buf.lines().map_while(Result::ok) {
+                    if let Some(u) = extract_oauth_url(&line) {
+                        if let Ok(mut g) = url_ref.lock() {
+                            if g.is_none() {
+                                *g = Some(u);
+                            }
+                        }
+                    } else {
+                        let clean = strip_ansi(&line);
+                        let trimmed = clean.trim();
+                        if !trimmed.is_empty() && !trimmed.starts_with("WARNING:") {
+                            if let Ok(mut g) = err_ref.lock() {
+                                *g = trimmed.chars().take(160).collect();
+                            }
+                        }
+                    }
+                }
+            });
+        };
+        spawn_reader(
+            stdout.map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+            Arc::clone(&auth_url),
+            Arc::clone(&last_error),
+        );
+        spawn_reader(
+            stderr.map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+            Arc::clone(&auth_url),
+            Arc::clone(&last_error),
+        );
+
+        // Wait up to 12 seconds for CLI to emit the OAuth URL
+        let wait_start = Instant::now();
+        let captured_url = loop {
+            if let Some(u) = auth_url.lock().ok().and_then(|g| g.clone()) {
+                break Some(u);
+            }
+            if let Ok(Some(_)) = child.try_wait() {
+                break None;
+            }
+            if wait_start.elapsed() > Duration::from_secs(12) {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(80));
+        };
+
+        let Some(url) = captured_url else {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&cli_dir);
+            let _ = fs::remove_dir_all(&browser_dir);
+            let detail = last_error
+                .lock()
+                .ok()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            return Err(if detail.is_empty() {
+                "未能获取登录链接（请检查本机 CLI 及代理状态）".into()
+            } else {
+                format!("未能获取登录链接：{detail}")
+            });
+        };
+
+        let browser_pid =
+            match spawn_isolated_browser(&browser_exe, &browser_dir, proxy.as_deref(), &url) {
+                Ok(pid) => pid,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = fs::remove_dir_all(&cli_dir);
+                    let _ = fs::remove_dir_all(&browser_dir);
+                    return Err(e);
+                }
+            };
+
+        let proxy_out = proxy.clone().unwrap_or_default();
+        let session = ActiveLoginSession {
+            id: session_id.clone(),
+            driver,
+            name: name.trim().to_owned(),
+            route_key,
+            browser_exe,
+            proxy,
+            cli_dir,
+            browser_dir,
+            cli_child: child,
+            cli_stdin,
+            browser_pids: vec![browser_pid],
+            auth_url,
+            last_error,
+            needs_code,
+            started_at: Instant::now(),
+        };
+        if let Ok(mut guard) = login_slot().lock() {
+            *guard = Some(session);
+        }
+
+        Ok(json!({
+            "sessionId": session_id,
+            "status": "waiting",
+            "authUrl": url,
+            "needsCode": needs_code,
+            "browserMode": browser_mode,
+            "proxyAddress": proxy_out,
+        }))
+    })
+    .await
+    .map_err(|_| "启动独立浏览器登录中断")?
+}
+
+#[tauri::command]
+pub async fn vault_login_poll(session_id: String) -> Res<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = login_slot().lock().map_err(|_| "登录会话状态异常")?;
+        let Some(sess) = guard.as_mut() else {
+            return Ok(json!({"status": "cancelled"}));
+        };
+        if sess.id != session_id {
+            return Ok(json!({"status": "cancelled"}));
+        }
+        if sess.started_at.elapsed() > Duration::from_secs(300) {
+            let mut expired = guard.take().unwrap();
+            expired.cleanup();
+            return Ok(json!({"status": "error", "error": "登录等待超时（5 分钟），已自动取消并清理临时浏览器目录"}));
+        }
+
+        match sess.cli_child.try_wait() {
+            Ok(None) => Ok(json!({
+                "status": "waiting",
+                "needsCode": sess.needs_code,
+                "authUrl": sess.auth_url.lock().ok().and_then(|g| g.clone()).unwrap_or_default(),
+            })),
+            Ok(Some(exit_status)) => {
+                let mut done = guard.take().unwrap();
+                if !exit_status.success() {
+                    let err_msg = done
+                        .last_error
+                        .lock()
+                        .ok()
+                        .map(|g| g.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "登录未完成或已取消".into());
+                    done.cleanup();
+                    return Ok(json!({"status": "error", "error": err_msg}));
+                }
+                let cred_res = if done.driver == "codex" {
+                    fs::read_to_string(done.cli_dir.join("auth.json"))
+                        .map_err(|_| "登录完成但未找到生成的 auth.json".to_owned())
+                } else {
+                    let p1 = done
+                        .cli_dir
+                        .join(".gemini/antigravity-cli/antigravity-oauth-token");
+                    let p2 = done.cli_dir.join("antigravity-acp/antigravity-oauth-token");
+                    fs::read_to_string(&p1)
+                        .or_else(|_| fs::read_to_string(&p2))
+                        .map_err(|_| "登录完成但未找到生成的 antigravity-oauth-token".to_owned())
+                };
+                let cred = match cred_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        done.cleanup();
+                        return Ok(json!({"status": "error", "error": e}));
+                    }
+                };
+                let saved = run_vault(json!({
+                    "action": "upsert",
+                    "driver": done.driver,
+                    "name": done.name,
+                    "routeKey": done.route_key,
+                    "credential": cred,
+                }));
+                done.cleanup();
+                match saved {
+                    Ok(vault) => Ok(json!({"status": "completed", "vault": vault})),
+                    Err(e) => Ok(json!({"status": "error", "error": e})),
+                }
+            }
+            Err(_) => {
+                let mut failed = guard.take().unwrap();
+                failed.cleanup();
+                Ok(json!({"status": "error", "error": "登录进程状态异常"}))
+            }
+        }
+    })
+    .await
+    .map_err(|_| "轮询登录状态中断")?
+}
+
+#[tauri::command]
+pub async fn vault_login_submit_code(session_id: String, code: String) -> Res<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            return Err("请先粘贴授权码或完整回调 URL".into());
+        }
+        let mut guard = login_slot().lock().map_err(|_| "登录会话状态异常")?;
+        let Some(sess) = guard.as_mut() else {
+            return Err("登录会话已结束，请重新启动登录".into());
+        };
+        if sess.id != session_id {
+            return Err("登录会话已变更，请重试".into());
+        }
+        let Some(stdin) = sess.cli_stdin.as_mut() else {
+            return Err("当前登录模式不需要手动提交授权码".into());
+        };
+        writeln!(stdin, "{trimmed}")
+            .and_then(|_| stdin.flush())
+            .map_err(|_| "提交授权码失败，登录进程可能已退出".into())
+    })
+    .await
+    .map_err(|_| "提交授权码中断")?
+}
+
+#[tauri::command]
+pub async fn vault_login_reopen_browser(session_id: String) -> Res<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = login_slot().lock().map_err(|_| "登录会话状态异常")?;
+        let Some(sess) = guard.as_mut() else {
+            return Err("登录会话已结束".into());
+        };
+        if sess.id != session_id {
+            return Err("登录会话已变更".into());
+        }
+        let url = sess
+            .auth_url
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or("暂未获取到登录链接")?;
+        let pid = spawn_isolated_browser(
+            &sess.browser_exe,
+            &sess.browser_dir,
+            sess.proxy.as_deref(),
+            &url,
+        )?;
+        sess.browser_pids.push(pid);
+        Ok(())
+    })
+    .await
+    .map_err(|_| "重新打开独立浏览器中断")?
+}
+
+#[tauri::command]
+pub async fn vault_login_cancel(session_id: String) -> Res<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Ok(mut guard) = login_slot().lock() {
+            if guard.as_ref().is_some_and(|s| s.id == session_id) {
+                if let Some(mut sess) = guard.take() {
+                    sess.cleanup();
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "取消登录中断")?
+}
+
 #[tauri::command]
 pub async fn vault_switch_cli(id: String) -> Res<Value> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -1704,5 +2204,50 @@ mod tests {
             .unwrap();
         assert!(c1_env2.iter().any(|e| e["name"] == "CUSTOM_VAR"));
         assert!(!c1_env2.iter().any(proxy_key));
+    }
+
+    #[test]
+    fn extracts_oauth_urls_and_builds_isolated_browser_args() {
+        let codex_line = "\x1b[32mhttps://auth.openai.com/oauth/authorize?response_type=code&client_id=abc\x1b[0m";
+        assert_eq!(
+            extract_oauth_url(codex_line).as_deref(),
+            Some("https://auth.openai.com/oauth/authorize?response_type=code&client_id=abc")
+        );
+        let agy_line = "  https://accounts.google.com/o/oauth2/auth?client_id=123&state=xyz  ";
+        assert_eq!(
+            extract_oauth_url(agy_line).as_deref(),
+            Some("https://accounts.google.com/o/oauth2/auth?client_id=123&state=xyz")
+        );
+        assert!(
+            extract_oauth_url("Starting local login server on http://localhost:1455.").is_none()
+        );
+
+        let args = build_isolated_browser_args(
+            Path::new(r"C:\tmp\browser-1"),
+            Some("http://127.0.0.1:18083"),
+            "https://auth.openai.com/oauth/authorize?x=1",
+        );
+        assert!(args
+            .iter()
+            .any(|a| a == r"--user-data-dir=C:\tmp\browser-1"));
+        assert!(args
+            .iter()
+            .any(|a| a == "--proxy-server=http://127.0.0.1:18083"));
+        assert!(args
+            .iter()
+            .any(|a| a == "--proxy-bypass-list=localhost;127.0.0.1;::1"));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("https://auth.openai.com/oauth/authorize?x=1")
+        );
+
+        let args_no_proxy = build_isolated_browser_args(
+            Path::new(r"C:\tmp\browser-2"),
+            None,
+            "https://accounts.google.com/o/oauth2/auth?a=1",
+        );
+        assert!(!args_no_proxy
+            .iter()
+            .any(|a| a.starts_with("--proxy-server=")));
     }
 }
